@@ -88,6 +88,46 @@
 #define   MT7996_PROBE_HOOK_RESULT_NOT_REACHED 0xffffffffu
 
 /* ------------------------------------------------------------------------
+ * 0x0090b000: Occupancy (firmware/stream/occ.h, firmware/dsp/occ.c)
+ *
+ * While a stream runs and PERIOD is not 0, our WM has DSP core 0 take the
+ * spectrum of a chunk of the stream now and then and keep account of it; every
+ * EVERY snapshots the core's report is brought here. The host writes the
+ * first three words (EVERY and THRESHOLD before PERIOD) and reads the rest;
+ * our WM clears PERIOD when it starts, so nothing runs that was not asked for.
+ *
+ * A report is read between two reads of SEQ: it is whole when both are the
+ * same even number, and new when that number is not the last one's.
+ * ------------------------------------------------------------------------ */
+#define MT7996_PROBE_OCC_BASE             0x0090b000u
+/* Host: the least number of chunks from one snapshot to the next (the firmware
+ * takes it as that give or take half); 0: off. */
+#define MT7996_PROBE_OCC_PERIOD           (MT7996_PROBE_OCC_BASE + 0x00u)
+/* Host: snapshots to a report (0 as 1). */
+#define MT7996_PROBE_OCC_EVERY            (MT7996_PROBE_OCC_BASE + 0x04u)
+/* Host: a bin is busy above this many times the noise floor; a float's bits. */
+#define MT7996_PROBE_OCC_THRESHOLD        (MT7996_PROBE_OCC_BASE + 0x08u)
+#define MT7996_PROBE_OCC_STATE            (MT7996_PROBE_OCC_BASE + 0x10u)
+#define   MT7996_PROBE_OCC_ST_OFF         0u
+#define   MT7996_PROBE_OCC_ST_RUNNING     1u
+/* What ended it, until PERIOD is written 0 and set again: */
+#define   MT7996_PROBE_OCC_ST_NO_DSP      2u	/* core 0 is in reset, or does not run our program */
+#define   MT7996_PROBE_OCC_ST_DMA_BUSY    3u	/* MEM_DMA was not idle */
+#define   MT7996_PROBE_OCC_ST_DMA_FAILED  4u	/* a copy did not finish, or not at its length */
+#define   MT7996_PROBE_OCC_ST_DSP_SILENT  5u	/* the core did not answer */
+#define MT7996_PROBE_OCC_SNAPSHOTS        (MT7996_PROBE_OCC_BASE + 0x14u)	/* since it was turned on */
+#define MT7996_PROBE_OCC_SEQ              (MT7996_PROBE_OCC_BASE + 0x18u)	/* 2 * reports; odd while one is written */
+/* The report: firmware/dsp/occ_layout.h struct occ_report, 8 words and then
+ * each bin's mean power (float), largest power (float), busy count, noise
+ * (float) and strong count. */
+#define MT7996_PROBE_OCC_REPORT           (MT7996_PROBE_OCC_BASE + 0x40u)
+#define MT7996_PROBE_OCC_REPORT_WORDS     328u	/* to 0x0090b560 */
+/* MEM_DMA's descriptor rings for the copies, 8 descriptors each. */
+#define MT7996_PROBE_OCC_TX_RING          (MT7996_PROBE_OCC_BASE + 0x800u)
+#define MT7996_PROBE_OCC_RX_RING          (MT7996_PROBE_OCC_BASE + 0x880u)
+#define MT7996_PROBE_OCC_END              (MT7996_PROBE_OCC_BASE + 0x900u)
+
+/* ------------------------------------------------------------------------
  * 0x0090f000: the stream producer's done word and results
  * ------------------------------------------------------------------------ */
 /* Done word, 16 bytes below the results: {magic, count or status}. */
@@ -99,6 +139,10 @@
 #define MT7996_PROBE_WM_GO                0x0090f008u
 #define   MT7996_PROBE_GO_MAGIC           0x474f474fu	/* "GOGO" */
 #define   MT7996_PROBE_STOP_MAGIC         0x504f5453u	/* "STOP" */
+/* The shift (bits [2:0], 0..7) the packers use for the chunks they reduce to
+ * 14 bits (iq_format.h, radio-reduced chunk); the host writes it while the
+ * stream runs, the producer relays it to the WA. */
+#define MT7996_PROBE_WM_SHIFT             0x0090f00cu
 #define MT7996_PROBE_WM_RES               0x0090f010u
 /*
  * HAZARD: a generic blob may use up to 500 result words from 0x0090f010,
@@ -136,18 +180,23 @@
 #define MT7996_PROBE_RES_WA_RA            0x3cu
 #define MT7996_PROBE_RES_WA_EXIT_CYCLES   0x40u
 #define MT7996_PROBE_RES_CTL_SERVED       0x44u
-#define MT7996_PROBE_RES_CHUNKS           0x48u	/* u64 from here on */
-#define MT7996_PROBE_RES_CYCLES           0x50u
-#define MT7996_PROBE_RES_WRITTEN          0x58u
-#define MT7996_PROBE_RES_CREDIT_WAITS     0x60u
-#define MT7996_PROBE_RES_WA_WAITS         0x68u
-#define MT7996_PROBE_RES_WM_WAITS         0x70u
-#define MT7996_PROBE_RES_WM_PACKS         0x78u
-#define MT7996_PROBE_RES_WM_PACK_CYCLES   0x80u
-#define MT7996_PROBE_RES_WA_PACKS         0x88u
-#define MT7996_PROBE_RES_WA_PACK_CYCLES   0x90u
-#define MT7996_PROBE_RES_WA_IDLE          0x98u
-#define MT7996_PROBE_RES_SIZE             0xa0u
+/* The longest slice of control work (cycles), and the longest one may be while this stream
+ * runs: three quarters of a lap of the capture ring, measured from the stream (0: never
+ * measured). A longer slice ends the stream with ST_OVERRUN (firmware/stream/ctl.h). */
+#define MT7996_PROBE_RES_CTL_SLICE_MAX    0x48u
+#define MT7996_PROBE_RES_CTL_SLICE_LIMIT  0x4cu
+#define MT7996_PROBE_RES_CHUNKS           0x50u	/* u64 from here on */
+#define MT7996_PROBE_RES_CYCLES           0x58u
+#define MT7996_PROBE_RES_WRITTEN          0x60u
+#define MT7996_PROBE_RES_CREDIT_WAITS     0x68u
+#define MT7996_PROBE_RES_WA_WAITS         0x70u
+#define MT7996_PROBE_RES_WM_WAITS         0x78u
+#define MT7996_PROBE_RES_WM_PACKS         0x80u
+#define MT7996_PROBE_RES_WM_PACK_CYCLES   0x88u
+#define MT7996_PROBE_RES_WA_PACKS         0x90u
+#define MT7996_PROBE_RES_WA_PACK_CYCLES   0x98u
+#define MT7996_PROBE_RES_WA_IDLE          0xa0u
+#define MT7996_PROBE_RES_SIZE             0xa8u
 
 /*
  * WM packed-chunk buffers (stream, 7168 bytes each = one 8 KiB chunk packed
@@ -195,6 +244,13 @@
  * control interpreter calls for MT7996_PROBE_CTL_OP_RF: our WM's main loop and the stream
  * producer, which is linked separately, reach it through this word. Written at start. */
 #define MT7996_PROBE_OWN_WM_RF_BUILD      (MT7996_PROBE_OWN_WM_STATUS + 0x98u)
+/* The guard on what a host's raw programs and calls may reach (firmware/stream/ctl.h "The
+ * guard"). Our WM clears UNLOCK at every start: it runs locked. The host writes the magic
+ * to lift the guard until the next load, for development. DENIED counts the calls the WM
+ * refused; a refused op is its program's status (MT7996_PROBE_CTL_DENIED). */
+#define MT7996_PROBE_OWN_WM_UNLOCK        (MT7996_PROBE_OWN_WM_STATUS + 0x9cu)
+#define   MT7996_PROBE_OWN_WM_UNLOCK_MAGIC 0x4b4c4e55u	/* 'UNLK' */
+#define MT7996_PROBE_OWN_WM_DENIED        (MT7996_PROBE_OWN_WM_STATUS + 0xa0u)
 /* Our WA's status block (firmware/wa/wa.h), after the WM's and up to the CTL mailbox: 8 words.
  * (It was at +0x80, on top of the WM's radio words.) */
 #define MT7996_PROBE_OWN_WA_STATUS        0x0090f3e0u
@@ -274,6 +330,12 @@
 /* An RF op's res only (the program goes on): a tune whose VCO reports no
  * lock afterwards (adie/sx.h ADIE_SX_STATUS_VCO != 0). */
 #define   MT7996_PROBE_CTL_RF_UNLOCKED    8u
+/* A raw op at a register the guard keeps from a host's programs, on a WM that is locked. */
+#define   MT7996_PROBE_CTL_DENIED         9u
+/* The program was acknowledged without being run, or without being run to its end: it was
+ * posted while the WM was at something else that serves the mailbox afresh afterwards (a radio
+ * command, a call, a stream's start or end). Its results are not this program's. Post it again. */
+#define   MT7996_PROBE_CTL_NOT_RUN        10u
 /* Measured cost: a full LO retune is about 1.5 ms of SPI; with packing the
  * WM has about 18% of its time to spare for control. [measured] */
 
@@ -300,9 +362,33 @@
  *           also sets the RC trim; refused there before the bring-up
  *   TRIM    b = RC trim code 0..31 (adie.h ADIE_RCTRIM), every chain
  *   STATUS  the band's synthesizer, filter and gain words
- *   LOCKS   every band's synthesizer status (RF_A_BAND ignored)
+ *   LOCKS   every band's synthesizer status, then every band's tuning-voltage
+ *           reading (sx.h ADIE_SX_VTMON) (RF_A_BAND ignored)
  *   BAND    the captured band: ICAPCR8 of the three ICAPs = RF_A_BAND, on
  *           a running ring
+ *   HOLD    b, c as TUNE: the LO moved by the synthesizer's frequency words
+ *           alone, its lock kept as it is. A TUNE locks the synthesizer
+ *           again, and each lock leaves the chains' LOs at random in one of
+ *           two phases half a turn apart from each other; a HOLD leaves
+ *           them as they are (to a degree or two, measured over 16 MHz).
+ *           Refused (BAD_ARG) unless the target is within RF_HOLD_REACH_MHZ
+ *           (band 0: RF_HOLD_REACH_MT7976_MHZ) of where the band last
+ *           locked and, on an MT7977, on the same
+ *           side of its ratio split (mt7977.h MT7977_FW_SPLIT_MHZ). The four
+ *           health words are read as after a TUNE, too early to judge by:
+ *           after a large move the loop takes tens of milliseconds, the
+ *           status flag reading too low or too high and the tuning-voltage
+ *           reading on its way until then (30 ms after 16 MHz, under 5 ms
+ *           up to 8 MHz [measured]). Read LOCKS until the flag is clear,
+ *           then hold the tuning voltage to its window (sx.h ADIE_SX_VTMON)
+ *   REPHASE b = chain: the chain's blocks handed to software (rfmodes.h
+ *           ADIE_CHAIN_OVR), set receiving, switched off and handed back.
+ *           The half turn between two chains' LOs is each chain's own: it
+ *           falls anew, at random, whenever a chain's blocks are switched
+ *           (about every other time on one unit's three radios; one time
+ *           in five on another unit's two MT7977s [measured]), as it
+ *           does at a new lock. This is the least that switches them: the
+ *           synthesizer and the other chains are left alone
  * res: MT7996_PROBE_CTL_OK; RF_UNLOCKED (TUNE); or a failure code | the
  * failing op of the expansion << 8 (MT7996_PROBE_CTL_STATUS_*), with BAD_OP
  * when our WM has not published its builder and BAD_ARG when it refuses
@@ -317,6 +403,15 @@
 #define   MT7996_PROBE_CTL_RF_STATUS      5u
 #define   MT7996_PROBE_CTL_RF_LOCKS       6u
 #define   MT7996_PROBE_CTL_RF_BAND        7u
+#define   MT7996_PROBE_CTL_RF_HOLD        8u
+#define   MT7996_PROBE_CTL_RF_REPHASE     9u
+/* How far from its last lock a HOLD moves the LO. On the MT7977s the phase between the chains
+ * stayed within a few degrees over 16 MHz either way and the settled tuning-voltage reading
+ * within 5..26 of its window 3..28 (4900..7100 MHz); the MT7976 uses more of the window for the
+ * same move (4..27 over 16 MHz at 2390..2480 MHz, 7..26 over 12) and at the bottom of its range
+ * follows 8 MHz but not 12. [measured, one unit] */
+#define   MT7996_PROBE_CTL_RF_HOLD_REACH_MHZ 16u
+#define   MT7996_PROBE_CTL_RF_HOLD_REACH_MT7976_MHZ 12u
 #define   MT7996_PROBE_CTL_RF_GAIN_AGC    0xffffffffu
 /*
  * The RF block, after the CTL mailbox: the report of the last RF op. Every
@@ -334,7 +429,7 @@
  *     TRIM    every chain's ADIE_RCTRIM as written
  *     STATUS  SX INT, FRAC, CFG and status, the frequency note, every
  *             chain's ADIE_RX_BW, then every chain's RXGAIN
- *     LOCKS   the SX status of bands 0, 1 and 2
+ *     LOCKS   the SX status of bands 0, 1 and 2, then their ADIE_SX_VTMON
  *     BAND    ICAP0 CR9 before, 0 three times (the CR8 writes), CR9 after
  */
 #define MT7996_PROBE_CTL_RF_BASE          0x0090fe40u
@@ -369,10 +464,12 @@
 #define MT7996_PROBE_SH_DONE              0x10u	/* every WA chunk below this is packed */
 #define MT7996_PROBE_SH_PUBLISHED         0x14u	/* WM publish point */
 #define MT7996_PROBE_SH_SENT              0x18u	/* chunks below this have left TX0 */
+#define MT7996_PROBE_SH_PACKING           0x1cu	/* WM: the stream's packing schedule, before the WA is raised */
 #define MT7996_PROBE_SH_STATUS            0x20u
 #define   MT7996_PROBE_SH_ST_STOPPED      1u
 #define   MT7996_PROBE_SH_ST_NO_GO        2u	/* go never came within 1 s */
 #define   MT7996_PROBE_SH_ST_WM_STALLED   3u	/* publish point still for 1 s */
+#define   MT7996_PROBE_SH_ST_NO_SCHEDULE  4u	/* the schedule has nothing for the WA to pack */
 #define MT7996_PROBE_SH_PACK_MAX          0x24u
 #define MT7996_PROBE_SH_PACKS             0x28u	/* u64 */
 #define MT7996_PROBE_SH_PACK_CYCLES       0x30u	/* u64 */

@@ -15,14 +15,15 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'host'))
 
-from w1700k import radio, rf, stream, wm  # noqa: E402
+from w1700k import occupancy, radio, rf, stream, wm  # noqa: E402
 from w1700k.config import Config, ExportConfig, UnitConfig  # noqa: E402
-from w1700k.unit import StepResult, UnitError  # noqa: E402
+from w1700k.unit import OUT, StepResult, UnitError  # noqa: E402
 
 BOOT_ID = '01234567-89ab-cdef-0123-456789abcdef'
 
@@ -54,7 +55,12 @@ ARITY = {'selftest': 0, 'identify': 0, 'bringup': 0, 'setup': 4, 'step': 2, 'cap
 EE_BUFFER = 0xE0100000            # where our WM's radio_ee lands in CRAM (any address will do)
 RF_BUILD = 0xE0050000             # its RF command builder
 # probe_page.h CTL status codes
-CTL_OK, CTL_BAD_OP, CTL_TIMEOUT, CTL_TOO_MANY, CTL_BAD_ARG = 0, 1, 2, 3, 7
+CTL_OK, CTL_BAD_OP, CTL_TIMEOUT, CTL_TOO_MANY, CTL_BAD_ARG, CTL_DENIED = 0, 1, 2, 3, 7, 9
+STREAM_BAD_PACKING, STREAM_NOT_READY, STREAM_BAD_PATHS = 0x200, 0x300, 0x400   # radio_cmd.h RADIO_STREAM_*: STREAM refused
+OWN_IMAGE = (0x00916400, 0x00938000)                      # our WM in ULM1 (firmware/wm/wm.h)
+GUARDED_MMIO = {0x70021008, 0x7C070030}                   # read or written: the eFuse control word, semaphore 12
+GUARDED_MMIO_WRITES = {0x820F3000}                        # written: band 1's ARB_SCR
+GUARDED_ADIE_READS = {1 << 16 | 15 << 12 | 0x222}         # die 1's TOP 0x222
 CTL_ACK, CTL_STATUS, CTL_SOFT, CTL_SERVED = rf.CTL_BASE + 4, rf.CTL_BASE + 8, rf.CTL_BASE + 0x24, rf.CTL_BASE + 0x14
 ICAP0_CR9 = 0x800230B4            # ICAP0's write pointer (hw/mt7996/icap.h)
 RING = 0x100000
@@ -68,8 +74,11 @@ class FakeDevice:
         self.adie = {}                    # A-die registers by die << 16 | k << 12 | index
         self.wm_up = False                # our WM runs its main loop
         self.wa_up = False
-        self.downloads = []               # per download step: ('acquire',), ('--reset',) or (file, *flags)
+        self.downloads = []               # per download step: ('acquire',), ('--reset',), ('rom',) for the
+                                          # ROM's read, or (file, *flags)
         self.download_failure = None      # a container file name whose download fails
+        self.rom = ROM                    # the boot ROM, as a host reads it
+        self.rom_read_failure = None      # an address at which its read fails
         self.radio_commands = []          # (name, args) per radio command our WM took
         self.radio_failures = {}          # name -> (res, fail code, fail arg): its next command fails so
         self.channels = {}                # band -> (LO Hz, bw class) of its SETUP, the class after a RATE
@@ -79,6 +88,7 @@ class FakeDevice:
         self.icap_band = None             # ICAPCR8 of the three ICAPs
         self.route_armed = False
         self.stream_packing = None        # the STREAM command's packing while it runs
+        self.stream_paths = None          # and how many capture paths it asked for (0: not said, one)
         self.pump = None                  # mt7996-stream: None, 'waiting' (no producer took go), 'streaming'
         self.pump_argv = None
         self.wa_stuck = False             # the WA does not leave the packer at the stream's end
@@ -87,6 +97,13 @@ class FakeDevice:
         self.sx_status = [0, 0, 0]        # each band's SX status [1:0] (0 locked); a reload keeps it
         self.unlocking = {}               # band -> the SX status its tunes leave (1 too low, 2 too high)
         self.lo, self.gain, self.filter, self.trim = {}, {}, {}, {}
+        self.lock_at = {}                 # band -> the LO its synthesizer last locked at (a HOLD moves from it)
+        self.locks = [0, 0, 0]            # each band's full locks: each may turn the chains' phase half a turn
+        self.hold_vtune = {}              # band -> the tuning-voltage reading its HOLDs settle at (13 otherwise)
+        self.hold_reads = {}              # band -> the LOCKS reads its loop takes to settle after a HOLD (0 otherwise)
+        self.settling = {}                # band -> the LOCKS reads its status flag still reads too high for
+        self.vtune = [15, 15, 15]         # each band's tuning-voltage reading
+        self.rephases = []                # (band, chain) of each REPHASE
         self.cr9 = 0x2000
         self.ctl_timeouts = 0             # the next N ctl ioctls time out
         self.setup_timeouts = 0           # ... and N after the pump starts (it takes the device)
@@ -94,6 +111,11 @@ class FakeDevice:
         self.dropped = set()              # addresses whose writes (host or W32 op) do not land
         self.calls = []                   # (fn, args) our WM was asked to call
         self.mtu = 9216
+        self.link_mbps = 10000            # eth1's negotiated speed; None: not reported
+        self.dsp_loaded = False           # the set's DSP image was downloaded: core 0 runs the occupancy program
+        self.occupancy_failure = None     # the state occupancy ends in when turned on (occupancy.FAILURES)
+        self.occupancy_report = None      # a report's words; None: one made up from its number
+        self.occupancy_reports = True     # False: turned on, it runs and no report comes
 
     @property
     def streaming(self):
@@ -116,12 +138,19 @@ class FakeDevice:
         state (sx_status)."""
         self.mem, self.wm_up, self.wa_up = {}, False, False
         self.stream_packing, self.route_armed, self.icap_band = None, False, None
+        self.dsp_loaded = False
+
+    def ready(self, band=1):
+        """The radio as a load leaves it: up, every band set up with its capture path, ICAP
+        listening to `band`. What a STREAM wants to find."""
+        self.set_st('radio_state', BROUGHT_UP | sum(CHAN(b) | CAPTURE(b) for b in range(3)) | wm.STATE_SELECTED[band])
+        self.icap_band = band
 
     def boot_wm(self):
         """Our WM after the set's download (wm_main): status block, mailbox served."""
         for name in wm.STATUS_WORDS:
             self.set_st(name, 0)
-        self.set_st('version', 6)
+        self.set_st('version', 7)
         self.set_st('radio_ee', EE_BUFFER)
         self.set_st('rf_build', RF_BUILD)
         self.set_st('state', wm.STATE_RUNNING)
@@ -140,14 +169,40 @@ class FakeDevice:
             self._run_program()
         elif addr == wm.CALL and value:
             args = [self.mem.get(wm.ARGS + 4 * i, 0) for i in range(4)]
-            self.calls.append((value, args))
             self.mem[wm.CALL] = 0
-            self.set_st('ret', sum(args))
+            if self.unlocked() or OWN_IMAGE[0] <= value < OWN_IMAGE[1]:
+                self.calls.append((value, args))
+                self.set_st('ret', sum(args))
+            else:                                         # locked: a call goes into our own image alone
+                self.set_st('ret', 0)
+                self.set_st('denied', self.st('denied') + 1)
             self.set_st('calls', self.st('calls') + 1)
         elif addr == wm.WA_START and value == wm.WA_START_REQ:
             self._start_wa()
         elif addr == wm.RADIO_REQ and value != self.st('radio_ack') and not self.stream_packing:
             self._radio()
+        elif addr == occupancy.PERIOD:
+            self._occupancy(value)
+
+    def _occupancy(self, period):
+        """What the stream producer makes of the occupancy period (firmware/stream/occ.h): off; or,
+        beside a stream, running and a report in the page at once; or the reason it cannot."""
+        if not period or not self.streaming:
+            self.mem[occupancy.STATE] = occupancy.OFF
+            return
+        if not self.dsp_loaded or self.occupancy_failure:
+            self.mem[occupancy.STATE] = self.occupancy_failure or 2
+            return
+        self.mem[occupancy.STATE] = occupancy.RUNNING
+        if not self.occupancy_reports:
+            return
+        every = self.mem.get(occupancy.EVERY, 0) or 1
+        number = self.mem.get(occupancy.SEQ, 0) // 2 + 1
+        words = self.occupancy_report or occupancy_words(number, every)
+        for i, w in enumerate(words):
+            self.mem[occupancy.REPORT + 4 * i] = w
+        self.mem[occupancy.SNAPSHOTS] = self.mem.get(occupancy.SNAPSHOTS, 0) + every
+        self.mem[occupancy.SEQ] = 2 * number
 
     def read(self, addr):
         if self.wm_up and addr == wm.STATUS:
@@ -172,7 +227,7 @@ class FakeDevice:
             res, code, arg = self.radio_failures.pop(name)
             self._radio_ack(res, code, arg)
         elif name == 'stream':
-            res = self._stream(args[0])
+            res = self._stream(args[0], args[1])
             if res is not None:                           # else acknowledged when the stream ends
                 self._radio_ack(res)
         else:
@@ -218,6 +273,7 @@ class FakeDevice:
             self.channels[band] = (hz, bwf & 0xFF)
             self.lo[band] = radio.actual_lo(band, hz)
             self.sx_status[band] = self.unlocking.get(band, self.sx_status[band])
+            self._locked(band)
         elif name == 'rate':                          # the sample rate alone: LO and filter stay
             band, bw = a[:2]
             if band > 2 or bw > (3 if band == 0 else 4):
@@ -241,6 +297,7 @@ class FakeDevice:
             if a[0] > 2:
                 return RADIO_ERR_ARG
             self.icap_band = a[0]
+            state = state & ~sum(wm.STATE_SELECTED.values()) | wm.STATE_SELECTED[a[0]]
         else:
             return RADIO_ERR_OP
         self.set_st('radio_state', state)
@@ -248,13 +305,21 @@ class FakeDevice:
 
     # --- streams ---
 
-    def _stream(self, packing):
-        """STREAM: the route and ICAP0 armed, the WA started for packing, the producer waiting for
-        the go word; None while it runs."""
-        if packing not in wm.RADIO_PACKING.values():
-            return RADIO_ERR_ARG
-        self.stream_packing = 'raw' if packing == wm.RADIO_PACKING['raw'] else 'half'
-        if self.stream_packing == 'half':
+    def _stream(self, packing, paths=0):
+        """STREAM: the WA started if the schedule has it pack, the route and ICAP0 armed (for one
+        path, or for two below the 320 MHz class), the producer waiting for the go word; None
+        while it runs."""
+        names = {code: name for name, code in wm.RADIO_PACKING.items()}
+        if packing not in names:
+            return STREAM_BAD_PACKING
+        state = self.st('radio_state')
+        band = next((b for b in range(3) if state & wm.STATE_SELECTED[b]), None)
+        if not state & UP or band is None or not state & CAPTURE(band):
+            return STREAM_NOT_READY
+        if paths > 2 or paths == 2 and self.channels[band][1] >= 4:
+            return STREAM_BAD_PATHS
+        self.stream_packing, self.stream_paths = names[packing], paths
+        if self.stream_packing != 'raw':
             self._start_wa()
         self.route_armed = True
         for i in range(4):
@@ -281,10 +346,10 @@ class FakeDevice:
         was, self.pump = self.pump, None
         self.mem[stream.GO_ADDR] = stream.STOP_MAGIC
         if was == 'streaming':
-            half = self.stream_packing == 'half'
-            exited = half and not self.wa_stuck
+            wa = self.stream_packing != 'raw'                      # the WA packs in half and full
+            exited = wa and not self.wa_stuck
             res32 = dict.fromkeys(stream.RES32, 0)
-            res32.update(status=status, wa_status=(1 | exited << 8) if half else 0)
+            res32.update(status=status, wa_status=(1 | exited << 8) if wa else 0)
             res64 = dict.fromkeys(stream.RES64, 0)
             res64.update(chunks=1000, cycles=720_000_000)
             words = [stream.DONE_MAGIC, status, 0, 0] + [res32[k] for k in stream.RES32]
@@ -292,7 +357,7 @@ class FakeDevice:
                 words += [res64[k] & 0xFFFFFFFF, res64[k] >> 32]
             for i, w in enumerate(words):
                 self.mem[stream.DONE_AT + 4 * i] = w
-            if not half or exited:
+            if not wa or exited:
                 self.route_armed = False
             self.stream_packing = None
             self._radio_ack(status)
@@ -325,9 +390,18 @@ class FakeDevice:
         self.mem[CTL_SERVED] = self.mem.get(CTL_SERVED, 0) + 1
         self.mem[CTL_ACK] = self.mem[rf.CTL_REQ]
 
+    def unlocked(self):
+        return self.st('unlock') == wm.UNLOCK_MAGIC
+
     def _op(self, op, a, b, c):
         """One op: (status, result)."""
         code, mem, adie = op & 0xFF, self.mem, self.adie
+        # The guard, as far as these tests go to it: the firmware's own list is tested as it is
+        # (tests/test_firmware_guard.py).
+        if not self.unlocked() and ((code in (rf.W32, rf.RMW32, rf.R32, rf.POLL) and a in GUARDED_MMIO) or
+                                    (code in (rf.W32, rf.RMW32) and a in GUARDED_MMIO_WRITES) or
+                                    (code == rf.AR and a in GUARDED_ADIE_READS)):
+            return CTL_DENIED, 0
         if code in (rf.W32, rf.RMW32):
             value = b if code == rf.W32 else (mem.get(a, 0) & ~b) | c
             mask = rf.ROUTE_GRANTS.get(a & ~3, 0)
@@ -369,6 +443,16 @@ class FakeDevice:
             self.cr9 = (self.cr9 + 0x2000) % RING
         return self.cr9
 
+    def _locked(self, band):
+        """Band's synthesizer has run a full lock: where a HOLD moves from, or nowhere if it failed."""
+        self.locks[band] += 1
+        self.settling.pop(band, None)
+        self.vtune[band] = 15
+        if self.sx_status[band] & 3:
+            self.lock_at.pop(band, None)
+        else:
+            self.lock_at[band] = self.lo[band]
+
     def _rf(self, command, band, b, c):
         """An RF op as our WM's builder and interpreter run it: (status, result), the RF block
         written (probe_page.h "RF commands")."""
@@ -386,6 +470,17 @@ class FakeDevice:
             self.lo[band] = lo = radio.actual_lo(band, hz)
             ops, outs = 33 if band == 0 else 100, [self.sx_status[band], 0x40, 0, 0x10000, 0]
             res = rf.RF_UNLOCKED if self.sx_status[band] & 3 else CTL_OK
+            self._locked(band)
+        elif command == rf.RF_HOLD:
+            hz, at = c << 32 | b, self.lock_at.get(band)
+            if (not rf.LO_RANGE[band][0] <= hz <= rf.LO_RANGE[band][1] or at is None
+                    or abs(hz - at) > rf.HOLD_REACH_HZ[band] + 1000):
+                return CTL_BAD_ARG, CTL_BAD_ARG
+            self.lo[band] = lo = radio.actual_lo(band, hz)
+            # read too early to judge by: the loop settles later, and LOCKS shows it
+            self.settling[band] = self.hold_reads.get(band, 0)
+            self.vtune[band] = self.hold_vtune.get(band, 13)
+            ops, outs = 8, [2, 15 << 12, 0, 0x10000, 0]
         elif command == rf.RF_GAIN:
             if b == rf.RF_GAIN_AGC:
                 word = 0
@@ -409,8 +504,17 @@ class FakeDevice:
             outs = self._sx_words(band) + [self.sx_status[band], round(self.lo.get(band, 0) / 1000)]
             outs += [self.filter.get(band, 0)] * n + [self.gain.get(band, 0)] * n
             ops = len(outs)
+        elif command == rf.RF_REPHASE:
+            if b >= n:
+                return CTL_BAD_ARG, CTL_BAD_ARG
+            self.rephases.append((band, b))
+            ops, outs = 5, []
         elif command == rf.RF_LOCKS:
-            ops, outs = 3, list(self.sx_status)
+            flags = list(self.sx_status)
+            for b_, left in list(self.settling.items()):
+                if left > 0:
+                    flags[b_], self.settling[b_] = 2, left - 1
+            ops, outs = 6, flags + [v << 12 for v in self.vtune]
         elif command == rf.RF_BAND:
             before = self._cr9()
             self.icap_band = band
@@ -496,6 +600,8 @@ class FakeUnit:
         self.module_replacements = 0
         self.sessions = []                                # every mt7996-ctl --serve started
         self.target = 'root@unit'
+        self.boot_id = BOOT_ID                            # changes when the unit reboots
+        self.calibration = None                           # the EEPROM file in its own partition, if any
 
     def tool(self, name):
         return f'{self.bin_dir}/{name}'
@@ -514,7 +620,10 @@ class FakeUnit:
         self.log.append(command)
         d = self.device
         if command.startswith('cat /proc/sys/kernel/random/boot_id'):
-            return self._done((BOOT_ID + '\n').encode() + self.files.get('/tmp/w1700k-state.json', b''))
+            uptime = f'{time.monotonic():.2f}\n' if '/proc/uptime' in command else ''
+            return self._done((self.boot_id + '\n' + uptime).encode() + self.files.get('/tmp/w1700k-state.json', b''))
+        if '"calibration"' in command:                    # radio.py unit_eeprom
+            return self._done(self.calibration or b'', rc=0 if self.calibration else 1)
         if command.startswith('sha256sum'):
             lines = [f'{hashlib.sha256(v).hexdigest()}  {k}' for k, v in self.files.items() if k.endswith('.bin')]
             return self._done('\n'.join(lines).encode())
@@ -543,7 +652,8 @@ class FakeUnit:
             return self._done(rc=0 if d.pump else 1)
         match = re.match(r'cat /sys/class/net/(\S+)/mtu ', command)
         if match:
-            return self._done(f'{d.mtu}\nup\n'.encode() if match.group(1) == 'eth1' else b'')
+            speed = '' if d.link_mbps is None else f'{d.link_mbps}\n'
+            return self._done(f'{d.mtu}\nup\n{speed}'.encode() if match.group(1) == 'eth1' else b'')
         if command.startswith('rm -f'):
             for path in command.split()[2:]:
                 self.files.pop(path, None)
@@ -591,6 +701,15 @@ class FakeUnit:
         if name == 'mt7996-probe' and argv[1:] == ['/dev/w1700k-sdr', '0x00901000', '4', '--acquire']:
             d.downloads.append(('acquire',))
             return StepResult(0, b'{"at":"read","pass":1,"ok":true,"word0":"0x00000000"}\n', b'', b'')
+        if name == 'mt7996-probe' and argv[1] == '/dev/w1700k-sdr' and argv[4:] == ['--raw', OUT]:
+            at, n = int(argv[2], 16), int(argv[3])
+            if d.downloads[-1:] != [('acquire',)] and d.downloads[-1:] != [('rom',)]:
+                raise AssertionError('the ROM is read with host ownership, before anything is downloaded')
+            if d.downloads[-1] != ('rom',):
+                d.downloads.append(('rom',))
+            if at == d.rom_read_failure:
+                return StepResult(1, b'{"at":"read","pass":1,"ok":false,"errno":"Input/output error"}\n', b'', b'')
+            return StepResult(0, b'{"at":"read","pass":1,"ok":true}\n', b'', d.rom[at - ROM_BASE:at - ROM_BASE + n])
         if name == 'mt7996-download' and argv[1:] == ['/dev/w1700k-sdr', '--reset']:
             d.downloads.append(('--reset',))
             d.reset()
@@ -601,25 +720,47 @@ class FakeUnit:
             if argv[2] not in self.files or file == d.download_failure:
                 line = {'at': 'download', 'ok': False, 'phase_name': 'WAIT_DOWNLOAD', 'errno': 'Timer expired'}
                 return StepResult(1, (json.dumps(line) + '\n').encode(), b'', b'')
+            if '--dsp' in flags:
+                d.dsp_loaded = True
             if '--wa' in flags:                           # the last FW_START: the ROM starts our WM
                 d.boot_wm()
             return StepResult(0, b'{"at":"download","ok":true}\n', b'', b'')
         raise AssertionError(f'unexpected client {argv}')
 
 
-FILES = {'patch': 'w1700k_rom_patch.bin', 'wm': 'w1700k_wm.bin', 'wa': 'w1700k_wa.bin'}
+def occupancy_words(number, snapshots, busy_bins=(40, 41, 42), share=0.5, skirts=()):
+    """An occupancy report's words (firmware/dsp/occ_layout.h struct occ_report): noise of 100 a
+    bin, and in `busy_bins` (in the program's order: bin k at k * fs / 64) a signal 20 dB over it
+    in `share` of the snapshots; `skirts`: bins busy with it but not strong."""
+    mean = [100.0 + (10000.0 * share if k in busy_bins else 0.0) for k in range(occupancy.BINS)]
+    most = [10000.0 if k in busy_bins else 130.0 for k in range(occupancy.BINS)]
+    strong = [round(snapshots * share) if k in busy_bins else 0 for k in range(occupancy.BINS)]
+    busy = [round(snapshots * share) if k in skirts else n for k, n in enumerate(strong)]
+    raw = (struct.pack('<IIIIIffI', number, snapshots, 4000, 233600, number * snapshots, 90.0, 900.0, 21) +
+           struct.pack(f'<{occupancy.BINS}f', *mean) + struct.pack(f'<{occupancy.BINS}f', *most) +
+           struct.pack(f'<{occupancy.BINS}I', *busy) + struct.pack(f'<{occupancy.BINS}f', *([100.0] * occupancy.BINS)) +
+           struct.pack(f'<{occupancy.BINS}I', *strong))
+    return list(struct.unpack(f'<{occupancy.REPORT_WORDS}I', raw))
+
+
+FILES = {'patch': 'w1700k_rom_patch.bin', 'wm': 'w1700k_wm.bin', 'dsp': 'w1700k_dsp.bin', 'wa': 'w1700k_wa.bin'}
+
+
+ROM_BASE, ROM = 0x00800000, bytes(range(256)) * 256           # the fake radio's boot ROM: 64 KiB
 
 
 def make_firmware(directory):
-    """A schema 2 firmware.json set (firmware/build.py) with small stand-in images."""
+    """A schema 4 firmware.json set (firmware/build.py) with small stand-in images, written for the
+    fake radio's ROM."""
     directory = Path(directory)
     containers = []
     for role, name in FILES.items():
         data = role.encode() * 64
         (directory / name).write_bytes(data)
         containers.append({'role': role, 'file': name, 'size': len(data), 'sha256': hashlib.sha256(data).hexdigest(),
-                           'flags': ['--wa'] if role == 'wa' else []})
-    manifest = {'schema': 2, 'containers': containers}
+                           'flags': [f'--{role}'] if role in ('dsp', 'wa') else []})
+    manifest = {'schema': 4, 'rom': {'base': ROM_BASE, 'size': len(ROM), 'sha256': [hashlib.sha256(ROM).hexdigest()]},
+                'containers': containers}
     (directory / 'firmware.json').write_text(json.dumps(manifest))
     return manifest
 
@@ -631,7 +772,7 @@ def make_config(tmp):
     eeprom = tmp / 'eeprom.bin'
     eeprom.write_bytes(bytes(range(256)) * 30 + b'\xff' * (16384 - 7680))
     return Config(unit=UnitConfig(bin_dir='/fake'), eeprom=eeprom, firmware_dir=tmp,
-                  export=ExportConfig(dst_mac='02:00:00:00:00:01'))
+                  export=ExportConfig(dst_mac='02:00:00:00:00:01', service=None))   # no test tells a real service
 
 
 def temp_dir():

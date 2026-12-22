@@ -26,10 +26,23 @@ struct SpectrumSettings {
     unsigned averaging = 0;    // FFT blocks per frame; 0: every sample
     bool peak = true;          // combine blocks by maximum, not mean power
     bool remove_dc = false;    // subtract each block's mean first
+    // Of a two-channel stream: the channel shown, 0 or 1, or kBothChannels: a frame of each over
+    // the same samples, channel 0's first (SpectrumFrame::channel says which a frame is).
+    unsigned channel = 0;
+    static constexpr unsigned kBothChannels = 2;
 
     // Throws std::runtime_error naming the first invalid field.
     void validate() const;
 };
+
+// dBFS of a frame's power value.
+float spectrum_db(float power);
+
+// Measures FFTW's plan of FFT size `n` and keeps it for later runs, unless it is kept already
+// or another process has that size in hand; behind one measuring another size it waits its
+// turn. What `w1700k-spectrum --measure-plan N` does, which a server that lacks the plan starts
+// by itself. 0, or 1 where the plan cannot be kept; throws for a size that is not an FFT size.
+int spectrum_measure_plan(unsigned n);
 
 // FFT window names, in the order the UI offers them, and each one's
 // equivalent noise bandwidth in bins.
@@ -51,7 +64,14 @@ struct SpectrumFrame {
     double sample_rate = 0;    // span of the frame, Hz
     unsigned blocks = 0;       // FFT blocks combined
     bool peak = false;
-    std::vector<float> db;     // dBFS per bin, from center - rate/2 upwards
+    // The channel of the stream the frame is of (0 of a one-channel stream). Frames say it so
+    // that those of two channels can travel together: a view of both is two frames over the
+    // same samples (the same run and index), one of each channel.
+    unsigned channel = 0;
+    // Power per bin relative to a full-scale tone (1 = 0 dBFS), from center - rate/2 upwards.
+    // Linear, so that frames merge and reduce to a view's bins without a logarithm per FFT bin;
+    // spectrum_db() converts what is sent.
+    std::vector<float> power;
 };
 
 class SpectrumEngine {
@@ -84,6 +104,9 @@ public:
         uint64_t frames_retuned = 0;  // frames dropped because they span or fall in a change
         uint64_t pairs_used = 0;      // samples that went into FFT blocks
         uint64_t pairs_dropped = 0;   // samples of frames skipped while the workers were busy
+        double share = 1;             // of the blocks "every sample" takes, the share the workers keep up with
+        bool measured = false;        // the FFT size in use runs on FFTW's measured plan (false: on its
+                                      // estimate, until the measured one is kept)
         uint64_t pairs_missing = 0;   // samples of blocks left out: a slice lost, overwritten or an event
         uint64_t slices_lost = 0;     // slices that never arrived
         uint64_t slices_skipped = 0;  // slices passed over while the scheduler was behind
@@ -93,6 +116,7 @@ public:
     Stats stats() const;
 
 private:
+    struct Plan;
     struct Transform;
     struct Job;
     struct Worker;
@@ -107,6 +131,7 @@ private:
     void work(Worker &worker);
     void finish(uint64_t sequence, std::shared_ptr<SpectrumFrame> frame);
     std::shared_ptr<const Transform> transform(unsigned size, const std::string &window);
+    void refine();  // the thread that has plans measured, and takes them up
     void add_segment(Segment segment);  // with mutex_ held
 
     const StreamClient &stream_;
@@ -129,6 +154,11 @@ private:
 
     std::mutex transforms_mutex_;
     std::map<std::pair<unsigned, std::string>, std::shared_ptr<const Transform>> transforms_;
+    std::map<unsigned, std::shared_ptr<const Plan>> plans_;  // by size; windows share them
+    std::deque<unsigned> refine_;                            // sizes whose plan is only estimated
+    std::condition_variable refine_ready_;
+    bool refine_stop_ = false;
+    std::thread refiner_;
 
     std::vector<std::unique_ptr<Worker>> workers_;
     std::thread scheduler_;

@@ -7,7 +7,7 @@
 // the server on a slow link) and reconnects by itself when the link drops.
 // Receiver settings go to the server as `set` and `run` messages; its
 // controller applies them and the status reports what the receiver does.
-import {Renderer, NO_DATA, PALETTES, paletteCss} from './render.js';
+import {Renderer, NO_DATA, PALETTES, CHANNEL_COLORS, paletteCss} from './render.js';
 
 const $ = (id) => document.getElementById(id);
 const clamp = (x, low, high) => Math.min(high, Math.max(low, x));
@@ -20,15 +20,21 @@ const DEFAULTS = {
     waterfallAttack: 1.0, waterfallDecay: 0.9,
     palette: 'sdrsharp', fill: true, peakHold: false,
     split: 0.42, maxFps: 0, maxKbps: 0, maxBins: -1,  // -1: automatic resolution
+    bothLayout: 'overlaid',  // both channels of a two-channel stream: 'overlaid' or 'side' by side
     sidebar: window.innerWidth > 900,
     open: {receiver: true, fft: true, display: false, stream: true, link: false},
+    // The analog filter follows the sample rate; asked of the receiver again on every connection.
+    filterFollow: true,
+    // The FFT settings chosen in this browser (size, window, rate, averaging, peak, dc), asked of
+    // the server again on every connection; one not chosen here is the server's.
+    fft: {},
 };
 const prefs = (() => {
     try {
         const saved = JSON.parse(localStorage.getItem('w1700k-spectrum') || '{}');
-        return {...DEFAULTS, ...saved, open: {...DEFAULTS.open, ...(saved.open || {})}};
+        return {...DEFAULTS, ...saved, open: {...DEFAULTS.open, ...(saved.open || {})}, fft: {...(saved.fft || {})}};
     } catch {
-        return {...DEFAULTS};
+        return {...DEFAULTS, open: {...DEFAULTS.open}, fft: {}};
     }
 })();
 let saveTimer = 0;
@@ -49,13 +55,18 @@ let windows = [];           // FFT windows the server offers: {name, bandwidth (
 let maxBins = 4096;         // most bins the server sends in a frame
 const spectrum = {key: '', start: 0, stop: 0, bins: 0, target: null, display: null, peak: null, settled: true};
 const waterfall = {key: '', row: null};
+// One trace and one waterfall a track: track 0 is what is shown of one signal; with both channels of
+// a two-channel stream shown, track 0 is channel 0 and track 1 channel 1.
+const spectra = [spectrum, {key: '', start: 0, stop: 0, bins: 0, target: null, display: null, peak: null, settled: true}];
+const waterfalls = [waterfall, {key: '', row: null}];
 const view = {offset: 0, span: 0};     // relative to the LO: centre offset and width, Hz
 const pointer = {x: -1, y: -1, inside: false};
 let marker = null;                     // Hz
 let pendingLo = null, pendingLoAt = 0;
 const dirty = {plot: true, overlay: true};
-const stats = {frames: 0, merged: 0, bytes: 0, renders: 0, draws: [], age: 0, renderFps: 0, dataFps: 0};
-window.w1700k = {stats, prefs, get status() { return status; }, get link() { return link.state; }};  // for inspection
+const stats = {frames: 0, shown: 0, merged: 0, bytes: 0, renders: 0, draws: [], age: 0, renderFps: 0, dataFps: 0};
+window.w1700k = {stats, prefs, get status() { return status; }, get link() { return link.state; },
+                 get playout() { return playout; }};  // for inspection
 
 const canvases = $('canvases');
 let renderer;
@@ -68,7 +79,7 @@ try {
 $('gl').addEventListener('webglcontextlost', (e) => e.preventDefault());
 $('gl').addEventListener('webglcontextrestored', () => {
     renderer.setup();
-    waterfall.key = '';
+    for (const w of waterfalls) w.key = '';
     dirty.plot = true;
 });
 
@@ -170,10 +181,23 @@ function onMessage(m) {
 
 // ---- frames -----------------------------------------------------------------------------------------
 
+// Frames stand for equal steps of sample time, but they arrive unevenly: the host that receives
+// the stream and computes them is busy, so some come tens of milliseconds late and the next few
+// right behind them. Shown as they arrive, the waterfall would stall and then jump. So each frame
+// is shown at its own place on the frames' clock (the sample time of those before it), a fixed
+// delay behind the earliest that frames have come: the spread of their arrival times over the last
+// seconds, and a margin. A frame later than any before raises the delay at once (the picture has
+// paused for it anyway); the delay falls back slowly, the frames then shown a tenth faster.
+const playout = {queue: [], media: 0, shift: 0, target: 0, delay: 0, second: -1, lo: [], hi: [], ran: 0, key: ''};
+const PLAYOUT_MIN = 30, PLAYOUT_MAX = 400, PLAYOUT_MARGIN = 25, PLAYOUT_WINDOW = 10;  // ms, ms, ms, s
+
 function onFrame(buffer) {
     const d = new DataView(buffer);
     if (d.getUint8(0) !== 1) return;
     const peakMode = d.getUint8(1) & 1, bins = d.getUint16(2, true), sequence = d.getUint32(4, true);
+    // Bit 1 of the flags: the channel the frame is of (0 or 1 of a two-channel stream). One channel
+    // is drawn at a time for now; a view of both takes its frames apart by this.
+    const channel = (d.getUint8(1) >> 1) & 1;
     send({t: 'ack', seq: sequence});
     const start = d.getFloat64(8, true), stop = d.getFloat64(16, true);
     const base = d.getFloat32(24, true), step = d.getFloat32(28, true);
@@ -181,34 +205,125 @@ function onFrame(buffer) {
     const codes = new Uint8Array(buffer, 48, bins);
     const db = new Float32Array(bins);
     for (let i = 0; i < bins; i++) db[i] = base + codes[i] * step;
+    stats.frames++;
+    stats.merged += merged - 1;
 
-    const key = `${bins}:${start}:${stop}:${peakMode}`;
-    if (key !== spectrum.key) {
-        Object.assign(spectrum, {key, start, stop, bins, display: db.slice(), peak: db.slice()});
-    } else if (prefs.peakHold) {
-        for (let i = 0; i < bins; i++) spectrum.peak[i] = Math.max(spectrum.peak[i], db[i]);
+    // With both channels shown the frames come in pairs over the same samples, channel 0's first:
+    // each goes to its own track, and the pair is one step of the display's clock.
+    const both = bothShown(), ms = (Math.max(1, merged) * 1000) / (status ? status.fft.rate : 100);  // the sample time it covers
+    queueFrame({db, bins, start, stop, time, channel, track: both ? channel : 0,
+                key: `${bins}:${start}:${stop}:${peakMode}:${both ? 'both' : channel}`,
+                ms: both && channel === 0 ? 0 : ms},
+               performance.now(), document.hidden);
+}
+
+function queueFrame(frame, now, hidden) {
+    const p = playout;
+    const restart = () => {
+        while (p.queue.length) showFrame(p.queue.shift());
+        Object.assign(p, {media: 0, shift: 0, target: 0, delay: 0, second: -1, lo: [], hi: []});
+    };
+    // Shown at once: on a page that is not being animated (hidden, or a window the browser has
+    // stopped animating without saying so), where a queue would only grow; and for a new view or
+    // tuning, so that zooming, panning and retuning answer as fast as the link does (what waited
+    // belongs to the old view).
+    if (hidden || now - p.ran > 250 || frame.key !== p.key) {
+        restart();
+        p.key = frame.key;
+        showFrame(frame);
+        return;
     }
-    spectrum.target = db;
-    spectrum.settled = false;
+    let offset = now - p.media;  // when it came, against the frames' own clock
+    // Far later than the delay can cover: frames are missing in between (the stream stopped, or
+    // the server skipped some), and the clock starts again here.
+    if (p.lo.length && offset - Math.min(...p.lo) > PLAYOUT_MAX + 100) {
+        restart();
+        offset = now;
+    }
+    const second = Math.floor(now / 1000);
+    if (second !== p.second) {  // the spread is kept per second, over the last PLAYOUT_WINDOW of them
+        p.second = second;
+        p.lo.unshift(Infinity);
+        p.hi.unshift(-Infinity);
+        p.lo.length = p.hi.length = Math.min(p.lo.length, PLAYOUT_WINDOW);
+    }
+    p.lo[0] = Math.min(p.lo[0], offset);
+    p.hi[0] = Math.max(p.hi[0], offset);
+    const earliest = Math.min(...p.lo);
+    p.delay = clamp(Math.max(...p.hi) - earliest + PLAYOUT_MARGIN, PLAYOUT_MIN, PLAYOUT_MAX);
+    p.target = earliest + p.delay;
+    if (p.target > p.shift) p.shift = p.target;
+    frame.at = p.media;
+    p.media += frame.ms;
+    p.queue.push(frame);
+}
+
+// Shows the queued frames that are due; called for every animation frame, `elapsed` ms after the last.
+function playFrames(now, elapsed) {
+    const p = playout;
+    p.ran = now;
+    if (p.shift > p.target) p.shift = Math.max(p.target, p.shift - 0.1 * elapsed);
+    while (p.queue.length && p.queue[0].at + p.shift <= now) showFrame(p.queue.shift());
+}
+
+function showFrame({db, bins, start, stop, time, key, track = 0}) {
+    stats.shown++;
+    const sp = spectra[track], fall = waterfalls[track];
+    if (key !== sp.key) {
+        Object.assign(sp, {key, start, stop, bins, display: db.slice(), peak: db.slice()});
+    } else if (prefs.peakHold) {
+        for (let i = 0; i < bins; i++) sp.peak[i] = Math.max(sp.peak[i], db[i]);
+    }
+    sp.target = db;
+    sp.settled = false;
 
     // SDR#'s waterfall smoothing, applied from row to row.
     let row = db;
-    if (waterfall.key === key) {
+    if (fall.key === key) {
         row = new Float32Array(bins);
-        const previous = waterfall.row, up = prefs.waterfallAttack, down = prefs.waterfallDecay;
+        const previous = fall.row, up = prefs.waterfallAttack, down = prefs.waterfallDecay;
         for (let i = 0; i < bins; i++) {
             const delta = db[i] - previous[i];
             row[i] = previous[i] + (delta > 0 ? up : down) * delta;
         }
     }
-    waterfall.key = key;
-    waterfall.row = row;
-    renderer.pushRow(row, start, stop, time);
+    fall.key = key;
+    fall.row = row;
+    renderer.pushRow(row, start, stop, time, track);
 
-    stats.frames++;
-    stats.merged += merged - 1;
     stats.age = performance.timeOrigin + performance.now() + link.clockOffset - time;
     dirty.plot = true;
+}
+
+// ---- one signal, or both channels ---------------------------------------------------------------------
+
+// Both channels of a two-channel stream are shown: the server sends a frame of each over the same
+// samples, channel 0's first.
+function bothShown() { return status?.receiver?.channels === 2 && status?.fft?.channel === 2; }
+// 'single': one trace and one waterfall. 'overlaid': both traces on one graph, the waterfall's
+// upper half channel 0 and its lower half channel 1. 'side': channel 0's plots in the left half,
+// channel 1's in the right, each over the whole view.
+function drawMode() { return !bothShown() ? 'single' : prefs.bothLayout === 'side' ? 'side' : 'overlaid'; }
+function paneCount() { return drawMode() === 'side' ? 2 : 1; }
+function paneWidth() { return canvases.clientWidth / paneCount(); }  // CSS pixels
+// The pane a pointer at x is in, and x within it.
+function paneAt(x) {
+    const w = paneWidth(), n = clamp(Math.floor(x / w), 0, paneCount() - 1);
+    return {pane: n, x: x - n * w};
+}
+let shownMode = 'single';
+// A change of what is drawn: the tracks hold other signals than they will, and the frames wanted
+// are a pane wide.
+function modeChanged() {
+    const mode = drawMode();
+    if (mode === shownMode) return;
+    shownMode = mode;
+    for (const sp of spectra) Object.assign(sp, {key: '', target: null, display: null, peak: null, settled: true});
+    for (const w of waterfalls) w.key = '';
+    renderer.clearWaterfall();
+    playout.key = '';
+    sendView();
+    dirty.plot = dirty.overlay = true;
 }
 
 // ---- view ----------------------------------------------------------------------------------------------
@@ -254,7 +369,7 @@ function sendViewSoon() {
 // Asks for the visible range plus a margin to pan into, at about one bin
 // per screen pixel.
 function sendView() {
-    const f = fullSpan(), v = visible(), width = renderer.canvas.width;
+    const f = fullSpan(), v = visible(), width = renderer.paneWidth(drawMode());  // a pane's device pixels
     let start = 0, stop = 0, bins = width;
     if (f) {
         const margin = (v.stop - v.start) * (view.span && view.span < f.rate ? 0.25 : 0);
@@ -267,22 +382,22 @@ function sendView() {
           fps: document.hidden ? 2 : prefs.maxFps, kbps: prefs.maxKbps});
 }
 
-function frequencyAt(x) {  // x in CSS pixels
+function frequencyAt(x) {  // x in CSS pixels; every pane shows the whole view
     const v = visible();
-    return v.start + (x / canvases.clientWidth) * (v.stop - v.start);
+    return v.start + (paneAt(x).x / paneWidth()) * (v.stop - v.start);
 }
 
 function zoomAround(x, factor) {
     const f = fullSpan();
     if (!f) return;
     const v = visible(), hz = frequencyAt(x), span = clamp((v.stop - v.start) * factor, minimumSpan(), f.rate);
-    const start = hz - (x / canvases.clientWidth) * span;
+    const start = hz - (paneAt(x).x / paneWidth()) * span;
     setView(start + span / 2 - f.lo, span);
 }
 
 function pan(pixels) {
     const v = visible();
-    setView(view.offset - (pixels / canvases.clientWidth) * (v.stop - v.start), v.stop - v.start);
+    setView(view.offset - (pixels / paneWidth()) * (v.stop - v.start), v.stop - v.start);
 }
 
 // Plot layout in CSS pixels.
@@ -420,14 +535,15 @@ new ResizeObserver(() => {
 // ---- drawing ----------------------------------------------------------------------------------------
 
 let traceColumns = new Float32Array(0), peakColumns = new Float32Array(0);
+let traceColumns1 = new Float32Array(0), peakColumns1 = new Float32Array(0);   // track 1's
 
 // For each device-pixel column: the maximum of the bins under it, or the
 // value interpolated between bins when zoomed in beyond them.
-function columns(values, out) {
-    const w = out.length, v = visible(), bins = spectrum.bins;
-    const scale = bins / (spectrum.stop - spectrum.start), step = (v.stop - v.start) / w;
+function columns(values, out, sp = spectrum) {
+    const w = out.length, v = visible(), bins = sp.bins;
+    const scale = bins / (sp.stop - sp.start), step = (v.stop - v.start) / w;
     for (let c = 0; c < w; c++) {
-        const b0 = (v.start + c * step - spectrum.start) * scale, b1 = b0 + step * scale;
+        const b0 = (v.start + c * step - sp.start) * scale, b1 = b0 + step * scale;
         if (b1 <= 0 || b0 >= bins) {
             out[c] = NO_DATA;
         } else if (b1 - b0 >= 1) {
@@ -442,46 +558,56 @@ function columns(values, out) {
     }
 }
 
-let lastTime = performance.now(), renderMark = performance.now(), renderCount = 0, dataMark = 0;
+let lastTime = performance.now(), renderMark = performance.now(), renderCount = 0, dataMark = 0, overlayAt = 0;
 function animate(now) {
     requestAnimationFrame(animate);
     const dt = Math.min(0.25, (now - lastTime) / 1000);
     lastTime = now;
+    playFrames(now, 1000 * dt);
 
     // SDR#'s spectrum attack and decay are per FFT frame; applied here in
     // proportion to the time passed, the trace glides at the display rate.
-    if (spectrum.target && !spectrum.settled) {
+    for (const sp of spectra) {
+        if (!sp.target || sp.settled) continue;
         const frames = dt * (status ? status.fft.rate : 40);
         const up = 1 - Math.pow(1 - prefs.spectrumAttack, frames), down = 1 - Math.pow(1 - prefs.spectrumDecay, frames);
-        const d = spectrum.display, t = spectrum.target;
+        const d = sp.display, t = sp.target;
         let moving = false;
         for (let i = 0; i < d.length; i++) {
             const delta = t[i] - d[i];
             d[i] += (delta > 0 ? up : down) * delta;
             if (delta > 0.05 || delta < -0.05) moving = true;
         }
-        spectrum.settled = !moving;
+        sp.settled = !moving;
         dirty.plot = true;
     }
 
     if (dirty.plot) {
         const started = performance.now(), l = layout();
-        const width = renderer.canvas.width;
+        const mode = drawMode(), width = renderer.paneWidth(mode);
         if (traceColumns.length !== width) {
             traceColumns = new Float32Array(width);
             peakColumns = new Float32Array(width);
+            traceColumns1 = new Float32Array(width);
+            peakColumns1 = new Float32Array(width);
         }
-        if (spectrum.display) {
-            columns(spectrum.display, traceColumns);
-            if (prefs.peakHold) columns(spectrum.peak, peakColumns);
-        } else {
-            traceColumns.fill(NO_DATA);
+        const tracks = [[spectra[0], traceColumns, peakColumns, 0], [spectra[1], traceColumns1, peakColumns1, 1]];
+        for (const [sp, trace, peak, n] of mode === 'single' ? tracks.slice(0, 1) : tracks) {
+            if (sp.display) {
+                columns(sp.display, trace, sp);
+                if (prefs.peakHold) columns(sp.peak, peak, sp);
+            } else {
+                trace.fill(NO_DATA);
+            }
+            renderer.setColumns(trace, prefs.peakHold ? peak : null, n);
         }
-        renderer.setColumns(traceColumns, prefs.peakHold ? peakColumns : null);
         renderer.draw(l, visible(), {top: prefs.top, bottom: prefs.top - prefs.range, contrast: prefs.contrast / 100,
-                                     fill: prefs.fill, peak: prefs.peakHold});
+                                     fill: prefs.fill, peak: prefs.peakHold, mode});
         dirty.plot = false;
-        dirty.overlay = true;
+        // The overlay shows the trace's level only at the pointer and the marker: with neither it
+        // stays as it is, and with one a few readings a second are enough. Redrawing it with
+        // every frame made the browser upload a second full-size canvas each time.
+        if ((pointer.inside || marker !== null) && now - overlayAt > 100) dirty.overlay = true;
         renderCount++;
         stats.draws.push(performance.now() - started);
         if (stats.draws.length > 240) stats.draws.shift();
@@ -489,6 +615,7 @@ function animate(now) {
     if (dirty.overlay) {
         drawOverlay();
         dirty.overlay = false;
+        overlayAt = now;
     }
     if (now - renderMark >= 1000) {
         stats.renderFps = (renderCount * 1000) / (now - renderMark);
@@ -511,14 +638,37 @@ function formatHz(hz, step) {
     return (hz / 1e6).toFixed(decimals);
 }
 
+const channelCss = (n) => `rgb(${CHANNEL_COLORS[n].map((c) => Math.round(255 * c)).join(', ')})`;
+
+// The grid, labels, marker and pointer above the plots. With both channels side by side there are
+// two panes, each over the whole view: the marker and the pointer are drawn in both, at the same
+// frequency, each with its own channel's level.
 function drawOverlay() {
     const ctx = renderer.context2d, r = renderer.ratio || 1;
-    const w = canvases.clientWidth, h = canvases.clientHeight, l = layout(), v = visible();
+    const total = canvases.clientWidth, h = canvases.clientHeight, l = layout(), v = visible();
+    const mode = drawMode(), count = paneCount(), w = total / count;
+    const at = pointer.inside ? paneAt(pointer.x) : null;
+    ctx.setTransform(r, 0, 0, r, 0, 0);
+    ctx.clearRect(0, 0, total, h);
+    for (let pane = 0; pane < count; pane++) {
+        ctx.save();
+        ctx.translate(pane * w, 0);
+        ctx.beginPath();
+        ctx.rect(0, 0, w, h);
+        ctx.clip();
+        drawPane(ctx, r, pane, w, h, l, v, mode, at);
+        ctx.restore();
+    }
+    if (count > 1) {  // between the panes
+        ctx.fillStyle = '#0d1116';
+        ctx.fillRect(Math.round(w) - 1, 0, 2, h);
+    }
+}
+
+function drawPane(ctx, r, pane, w, h, l, v, mode, at) {
     const x = (hz) => ((hz - v.start) / (v.stop - v.start)) * w;
     const top = prefs.top, bottom = prefs.top - prefs.range;
     const y = (db) => ((top - db) / (top - bottom)) * l.spectrum;
-    ctx.setTransform(r, 0, 0, r, 0, 0);
-    ctx.clearRect(0, 0, w, h);
     ctx.font = '11px system-ui, sans-serif';
     ctx.textBaseline = 'middle';
 
@@ -571,9 +721,47 @@ function drawOverlay() {
         ctx.setLineDash([]);
     }
 
-    const levelAt = (px) => {
-        const c = Math.round(px * r);
-        return c >= 0 && c < traceColumns.length && traceColumns[c] > NO_DATA ? traceColumns[c] : null;
+    // Which channel is where. Overlaid: both traces on this graph, the waterfall's upper half
+    // channel 0 and its lower half channel 1. Side by side: this pane is one channel's.
+    const fallTop = l.spectrum + l.axis, lowerFall = Math.floor(l.waterfall / 2), upperFall = l.waterfall - lowerFall;
+    const tag = (text, xx, yy, color, align = 'right') => {
+        ctx.font = '11px system-ui, sans-serif';
+        const width = ctx.measureText(text).width + 10, left = align === 'right' ? xx - width : xx;
+        ctx.fillStyle = 'rgba(10, 13, 17, 0.75)';
+        ctx.fillRect(left, yy - 9, width, 18);
+        ctx.fillStyle = color;
+        ctx.textAlign = 'left';
+        ctx.fillText(text, left + 5, yy);
+    };
+    if (mode === 'side') {
+        tag(`Channel ${pane}`, w - 6, 14, channelCss(pane));
+    } else if (mode === 'overlaid') {
+        tag('Channel 1', w - 6, 14, channelCss(1));
+        tag('Channel 0', w - 6 - 70, 14, channelCss(0));
+        if (lowerFall > 24) {
+            tag('Channel 0', 4, fallTop + 12, channelCss(0), 'left');
+            tag('Channel 1', 4, fallTop + upperFall + 12, channelCss(1), 'left');
+            ctx.fillStyle = 'rgba(13, 17, 22, 0.9)';
+            ctx.fillRect(0, fallTop + upperFall - 1, w, 2);
+        }
+    }
+
+    // The traces whose level is read at a point of this pane, and the waterfall row under a point.
+    const here = mode === 'side' ? [pane] : mode === 'overlaid' ? [0, 1] : [0];
+    const levelAt = (px, track) => {
+        const values = track ? traceColumns1 : traceColumns, c = Math.round(px * r);
+        return c >= 0 && c < values.length && values[c] > NO_DATA ? values[c] : null;
+    };
+    const levels = (px) => {
+        const found = here.map((track) => [track, levelAt(px, track)]).filter(([, level]) => level !== null);
+        if (!found.length) return '';
+        if (here.length === 1) return `  ${found[0][1].toFixed(1)} dBFS`;
+        return '  ' + found.map(([track, level]) => `ch ${track}: ${level.toFixed(1)}`).join('  ') + ' dBFS';
+    };
+    const rowTimeAt = (py) => {
+        const into = py - fallTop;
+        if (mode === 'overlaid') return into < upperFall ? renderer.rowTime(Math.floor(into), 0) : renderer.rowTime(Math.floor(into - upperFall), 1);
+        return renderer.rowTime(Math.floor(into), mode === 'side' ? pane : 0);
     };
     const label = (text, xx, yy, color) => {
         ctx.font = '12px system-ui, sans-serif';
@@ -594,13 +782,11 @@ function drawOverlay() {
             ctx.moveTo(xx, 0);
             ctx.lineTo(xx, h);
             ctx.stroke();
-            const level = levelAt(xx);
-            label(`${(marker / 1e6).toFixed(digits)} MHz${level === null ? '' : `  ${level.toFixed(1)} dBFS`}`,
-                  xx, 24, '#ffc766');
+            label(`${(marker / 1e6).toFixed(digits)} MHz${levels(xx)}`, xx, 34, '#ffc766');
         }
     }
-    if (pointer.inside && !drag?.moved) {
-        const xx = Math.round(pointer.x) + 0.5;
+    if (at && !drag?.moved) {
+        const xx = Math.round(at.x) + 0.5;
         ctx.strokeStyle = 'rgba(255, 255, 255, 0.35)';
         ctx.beginPath();
         ctx.moveTo(xx, 0);
@@ -608,14 +794,13 @@ function drawOverlay() {
         ctx.stroke();
         let text = `${(frequencyAt(pointer.x) / 1e6).toFixed(digits)} MHz`;
         if (pointer.y < l.spectrum) {
-            const level = levelAt(pointer.x);
-            if (level !== null) text += `  ${level.toFixed(1)} dBFS`;
+            text += levels(at.x);
             if (marker !== null) text += `  Δ ${((frequencyAt(pointer.x) - marker) / 1e3).toFixed(1)} kHz`;
-        } else if (pointer.y > l.spectrum + l.axis) {
-            const t = renderer.rowTime(Math.floor(pointer.y - l.spectrum - l.axis));
+        } else if (pointer.y > fallTop) {
+            const t = rowTimeAt(pointer.y);
             if (t) text += `  ${((Date.now() + link.clockOffset - t) / 1000).toFixed(1)} s ago`;
         }
-        label(text, pointer.x, clamp(pointer.y - 18, 12, h - 12), '#e8eef5');
+        label(text, at.x, clamp(pointer.y - 18, 12, h - 12), '#e8eef5');
     }
 }
 
@@ -633,6 +818,7 @@ function toast(text, kind = '') {
     $('toasts').append(element);
     if (++toastCount > 4) $('toasts').firstElementChild?.remove();
     setTimeout(() => { element.remove(); toastCount--; }, 6000);
+    return element;
 }
 
 // ---- status ----------------------------------------------------------------------------------------
@@ -672,11 +858,19 @@ function onHello(m) {
     $('lna').max = String(m.max_lna ?? 4);
     $('lpf').max = String(m.max_lpf ?? 9);
     draft = null;
+    fftRestored = false;
+    followRestored = false;
 }
 
+// A refused request arrives twice: as the controller's own log line, then as the request's failure
+// ("configure failed: " and the same words). One pop-up says it, in the fuller wording.
+let lastNotice = null;
 function onNotice(m) {
-    const level = m.level || 'error';
-    toast(m.text, level === 'info' ? '' : 'bad');
+    const level = m.level || 'error', now = performance.now();
+    const repeats = lastNotice && now - lastNotice.at < 5000 && lastNotice.element.isConnected &&
+        (m.text === lastNotice.text || m.text.endsWith(`: ${lastNotice.text}`));
+    if (repeats) lastNotice.element.textContent = m.text;
+    else lastNotice = {element: toast(m.text, level === 'info' ? '' : 'bad'), text: m.text, at: now};
     if (level !== 'info' && pendingLo !== null) {  // a refused tune: show the LO the receiver has
         pendingLo = null;
         showFrequency();
@@ -699,6 +893,7 @@ function onStatus(m) {
         sendView();
     }
     if (!previous || previous.fft.size !== s.fft.size) setView(view.offset, view.span);
+    restoreFft(s.fft);
 
     // Top bar. With a controller the run button shows what the receiver does; without one, what arrives.
     const on = managed() ? streaming() : s.running;
@@ -715,8 +910,14 @@ function onStatus(m) {
     if (r) {
         const radio = radioState()?.radio;
         const half = radio && radio.loaded && radio.capture_rate && radio.capture_rate !== radio.sample_rate;
+        // What the stream carries: the samples' depth and how they are packed for the link.
+        const stream = radioState()?.stream, packing = stream?.running ? PACKING[stream.packing] : null;
         $('span').textContent = `${r.sample_rate / 1e6} Msps` + (half ? ` (${rateLabel(radio)})` : '') +
-            (radio && radio.loaded ? ` · ${RF_NAMES[radio.rf_band] || ''}` : '');
+            (radio && radio.loaded ? ` · ${RF_NAMES[radio.rf_band] || ''}` : '') +
+            (packing ? ` · ${packing.label}${stream.packing_manual ? ' (manual)' : ''}` : '');
+        const gbit = stream?.link_mbps ? ` for the ${stream.link_mbps / 1000} Gbit/s link` : '';
+        $('span').title = packing
+            ? `${packing.detail} ${stream.packing_manual ? 'Set by hand.' : `Chosen automatically${gbit}.`}` : '';
     }
 
     if (!link.replaced) showMessage(s.state === 'waiting' ? s.message : '');
@@ -764,6 +965,7 @@ function showStream(s) {
             ['Capacity', `${mibOf(capacity).toFixed(0)} MiB, ${((capacity * 2048) / s.receiver.sample_rate).toFixed(2)} s`],
             ['Peak', `${mibOf(ringPeak).toFixed(1)} MiB`],
             ['FFT workers', `${sp.workers}, ${sp.queued} frames queued`],
+            ['FFT plan', sp.plan === 'measured' ? 'measured' : 'estimated, the measured one being found'],
         ]);
         const errors = ERRORS.reduce((sum, k) => sum + (t[k] || 0), 0);
         setPill('pill-errors', errors ? `${errors} errors` : 'no errors', errors ? 'bad' : 'good');
@@ -805,6 +1007,7 @@ function showLinkStats(l) {
         ['State', link.state],
         ['Round trip', link.rtt === null ? '—' : `${link.rtt.toFixed(0)} ms`],
         ['Data age', stats.frames ? `${Math.max(0, stats.age).toFixed(0)} ms` : '—'],
+        ['Smoothing', `shown ${playout.delay.toFixed(0)} ms behind, ${playout.queue.length} frames waiting`],
         ['Frames', `${stats.dataFps.toFixed(1)}/s received, ${(l ? l.merged : 0).toFixed(1)}/s merged`],
         ['Drawing', `${stats.renderFps.toFixed(0)} fps, ${percentile(stats.draws, 0.95).toFixed(2)} ms p95`],
     ];
@@ -996,6 +1199,27 @@ function bindSlider(id, onValue) {
 // ---- receiver ---------------------------------------------------------------------------------
 
 const RF_NAMES = {'2g': '2.4 GHz', '5g': '5 GHz', '6g': '6 GHz'};
+// The controller's packings. raw, half and full carry the radio's 14-bit I and Q bit for bit; the
+// numbered ones are requantised on the unit, each block of 2048 samples with a scale of its own.
+const reduced = (bits, each, below) => ({
+    label: `${each}, reduced (${bits} b/sample)`,
+    detail: `I and Q requantised on the unit to ${each} each, every 2048 samples with their own scale: not ` +
+        `lossless, the quantisation noise lies about ${below} dB below each block's peak.`});
+const PACKING = {
+    split: {label: '7-bit, reduced (14 b/sample)',
+            detail: 'I and Q requantised to 7 bits each, every other block of 2048 samples by the radio itself ' +
+                'under a shift that follows the signal, the ones between on the unit with their own scale: not ' +
+                'lossless, the quantisation noise lies about 41 to 47 dB below the blocks\' peaks.'},
+    16: reduced(16, '8-bit', 53),
+    14: reduced(14, '7-bit', 47),
+    8: reduced(8, '4-bit', 28),
+    7: reduced(7, '11-level', 25),
+    raw: {label: '14-bit, raw (32 b/sample)', detail: '14-bit I and Q as captured, 32 bits per sample on the link.'},
+    half: {label: '14-bit, half packed (30 b/sample)',
+           detail: '14-bit I and Q, lossless: every other chunk packed to 28 bits per sample, 30 on average.'},
+    full: {label: '14-bit, packed (28 b/sample)',
+           detail: '14-bit I and Q, lossless: every chunk packed to 28 bits per sample.'},
+};
 
 function control() { return status && status.controller; }  // the server's controller section
 function managed() { return control()?.mode === 'managed'; }
@@ -1129,6 +1353,8 @@ function showReceiver(s) {
         }
         const rf = st.rf || {};
         showSegmented('filter', rf.filter_mhz);
+        showValue($('filter-follow'), !!rf.filter_follows_rate);
+        restoreFollow(rf);
         showValue($('flatten'), !!r?.flatten);
         showValue($('agc'), !!rf.agc);
         if (rf.lna !== null && rf.lna !== undefined) showValue($('lna'), rf.lna);
@@ -1136,6 +1362,13 @@ function showReceiver(s) {
         showGainOutputs();
     }
     showConfigNote();
+    // A running stream shows what it is; a stopped one, what the next start asks for.
+    const two = r?.channels === 2;
+    if (streaming()) showValue($('two-channels'), two);
+    $('two-channels').disabled = streaming();
+    $('channels-note').textContent = two ? 'The stream is of two channels: chains 0 and 1, one gain on both.'
+        : streaming() && $('two-channels').checked ? '' : !streaming() && $('two-channels').checked ? 'Applies from the next start.' : '';
+    $('fft-channel-row').hidden = !two;
     $('flatten-note').textContent = !r?.flatten ? ''
         : r.flatten_active ? 'The stream is corrected: the decimation\'s roll-off is divided out of the samples.'
         : r.flatten_available ? 'Applies from the next slices.'
@@ -1164,6 +1397,7 @@ function enableControls() {
     if (idle) {
         $('lo').disabled = !rf;
         for (const b of $('filter').querySelectorAll('button')) b.disabled = !rf;
+        $('filter-follow').disabled = !rf;
         $('agc').disabled = !rf;
         $('lna').disabled = $('lpf').disabled = !rf || $('agc').checked;
         const band = Number($('band').value);
@@ -1178,7 +1412,8 @@ function enableControls() {
 }
 
 $('run').addEventListener('click', () => {
-    if (!send({t: 'run', on: !streaming()})) toast('Not connected.', 'bad');
+    // Two channels are asked for with the start; a stream that runs keeps what it was started with.
+    if (!send({t: 'run', on: !streaming(), channels: $('two-channels').checked ? 2 : 1})) toast('Not connected.', 'bad');
 });
 $('band').addEventListener('change', editConfig);
 for (const b of $('rate').querySelectorAll('button'))
@@ -1195,8 +1430,32 @@ $('configure').addEventListener('click', () => {
     draft = c;
     if (!send({t: 'set', ...c})) toast('Not connected.', 'bad');
 });
+// A width chosen by hand ends the filters' following the sample rate (the receiver's rule, and
+// what this browser then remembers); the checkbox starts it again, on every band.
+function rememberFollow(on) {
+    prefs.filterFollow = on;
+    savePrefs();
+}
 for (const b of $('filter').querySelectorAll('button'))
-    b.addEventListener('click', () => setReceiver('filter', {filter: Number(b.dataset.v)}, true));
+    b.addEventListener('click', () => {
+        rememberFollow(false);
+        setReceiver('filter', {filter: Number(b.dataset.v)}, true);
+    });
+$('filter-follow').addEventListener('change', () => {
+    touched.set($('filter-follow'), performance.now());
+    rememberFollow($('filter-follow').checked);
+    setReceiver('filter_follow', {filter_follow: $('filter-follow').checked}, true);
+});
+// Once per connection, when the receiver is there to ask: what this browser remembers. A
+// receiver loaded afresh follows the rate, and another browser or the command line may have
+// left it otherwise.
+let followRestored = false;
+function restoreFollow(rf) {
+    if (followRestored || !receiverReady() || busy() || !radioState()?.radio?.loaded) return;
+    followRestored = true;
+    if (typeof rf.filter_follows_rate === 'boolean' && rf.filter_follows_rate !== prefs.filterFollow)
+        send({t: 'set', filter_follow: prefs.filterFollow});
+}
 function sendGain(immediate) {
     if ($('agc').checked) setReceiver('gain', {agc: true}, true);
     else setReceiver('gain', {agc: false, lna: Number($('lna').value), lpf: Number($('lpf').value)}, immediate);
@@ -1224,10 +1483,44 @@ const AVERAGING = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 0];
 const SIZES = Array.from({length: 10}, (_, k) => 512 * 2 ** k);
 $('fft-size').replaceChildren(...SIZES.map((n) => new Option(n.toLocaleString('en-US'), String(n))));
 // Only the fields that changed: the server keeps the rest, so quick
-// successive changes cannot undo each other.
+// successive changes cannot undo each other. What is chosen here is remembered
+// in this browser, and asked of the server again whenever the page connects:
+// the server starts with its own defaults, and another browser may have set others.
 function sendFft(changes) {
+    Object.assign(prefs.fft, changes);
+    savePrefs();
     if (!send({t: 'fft', ...changes})) toast('Not connected.', 'bad');
 }
+
+let fftRestored = false;  // this connection has been asked for the remembered settings
+function restoreFft(current) {
+    if (fftRestored) return;
+    fftRestored = true;
+    const usable = {  // what a newer or older server may no longer offer is forgotten, not asked for
+        size: (v) => SIZES.includes(v),
+        window: (v) => windows.some((w) => w.name === v),
+        rate: (v) => typeof v === 'number' && v >= 1 && v <= 100,
+        averaging: (v) => AVERAGING.includes(v),
+        peak: (v) => typeof v === 'boolean',
+        dc: (v) => typeof v === 'boolean',
+        channel: (v) => v === 0 || v === 1 || v === 2,
+    };
+    const changes = {};
+    for (const [key, value] of Object.entries(prefs.fft)) {
+        if (!usable[key]?.(value)) delete prefs.fft[key];
+        else if (current[key] !== value) changes[key] = value;
+    }
+    if (Object.keys(changes).length) send({t: 'fft', ...changes});
+}
+
+// The server's own settings again (it names them in its hello), and nothing remembered here.
+const FFT_DEFAULTS = {size: 262144, window: 'blackman-harris-4', rate: 100, averaging: 0, peak: true, dc: false};
+$('fft-defaults').addEventListener('click', () => {
+    prefs.fft = {};
+    savePrefs();
+    for (const id of ['fft-size', 'fft-window', 'fft-rate', 'fft-averaging', 'fft-dc']) touched.delete($(id));
+    if (!send({t: 'fft', ...(hello?.fft_defaults || FFT_DEFAULTS)})) toast('Not connected.', 'bad');
+});
 $('fft-size').addEventListener('change', () => sendFft({size: Number($('fft-size').value)}));
 $('fft-window').addEventListener('change', () => sendFft({window: $('fft-window').value}));
 bindSlider('fft-rate', (v, immediate) => { if (immediate) sendFft({rate: v}); });
@@ -1235,6 +1528,15 @@ bindSlider('fft-averaging', (v, immediate) => {
     $('fft-averaging').nextElementSibling.textContent = AVERAGING[v] || 'all';
     if (immediate) sendFft({averaging: AVERAGING[v]});
 });
+for (const b of $('fft-channel').querySelectorAll('button'))
+    b.addEventListener('click', () => sendFft({channel: Number(b.dataset.v)}));
+for (const b of $('both-layout').querySelectorAll('button'))
+    b.addEventListener('click', () => {
+        prefs.bothLayout = b.dataset.v;
+        savePrefs();
+        showSegmented('both-layout', prefs.bothLayout);
+        modeChanged();
+    });
 for (const b of $('fft-detector').querySelectorAll('button'))
     b.addEventListener('click', () => sendFft({peak: b.dataset.v === 'peak'}));
 $('fft-dc').addEventListener('change', () => sendFft({dc: $('fft-dc').checked}));
@@ -1249,6 +1551,10 @@ function showFft(s) {
     if (document.activeElement !== $('fft-averaging')) $('fft-averaging').nextElementSibling.textContent = f.averaging || 'all';
     showSegmented('fft-detector', f.peak ? 'peak' : 'average');
     showValue($('fft-dc'), f.dc);
+    showSegmented('fft-channel', f.channel || 0);
+    showSegmented('both-layout', prefs.bothLayout);
+    $('both-layout-row').hidden = !bothShown();
+    modeChanged();
     const rate = s.receiver ? s.receiver.sample_rate : 80e6, bin = rate / f.size;
     const rbw = bin * (windows.find((w) => w.name === f.window)?.bandwidth || 1);
     $('fft-note').textContent = `Bins ${(bin / 1e3).toFixed(2)} kHz apart, resolution bandwidth ${(rbw / 1e3).toFixed(2)} kHz. ` +
@@ -1257,14 +1563,22 @@ function showFft(s) {
 }
 
 // Display preferences (this browser only).
+const preferences = new Map();  // key -> show its value in its control, and apply it
 function bindPreference(id, key, apply) {
     const input = $(id);
     const read = () => (input.type === 'checkbox' ? input.checked
                         : typeof DEFAULTS[key] === 'number' ? Number(input.value) : input.value);
-    if (input.type === 'checkbox') input.checked = prefs[key];
-    else input.value = String(prefs[key]);
     const output = document.querySelector(`output[for="${id}"]`);
-    if (output) output.textContent = input.value;
+    const show = () => {
+        if (input.type === 'checkbox') input.checked = prefs[key];
+        else input.value = String(prefs[key]);
+        if (output) output.textContent = input.value;
+    };
+    show();
+    preferences.set(key, () => {
+        show();
+        apply?.();
+    });
     input.addEventListener(input.type === 'range' ? 'input' : 'change', () => {
         prefs[key] = read();
         if (output) output.textContent = input.value;
@@ -1286,15 +1600,28 @@ bindPreference('s-decay', 'spectrumDecay');
 bindPreference('w-attack', 'waterfallAttack');
 bindPreference('w-decay', 'waterfallDecay');
 bindPreference('fill', 'fill');
-bindPreference('peak-hold', 'peakHold', () => { if (spectrum.target) spectrum.peak = spectrum.display.slice(); });
+bindPreference('peak-hold', 'peakHold', () => { for (const sp of spectra) if (sp.target) sp.peak = sp.display.slice(); });
 bindPreference('contrast', 'contrast');
 bindPreference('range', 'range');
 bindPreference('offset', 'top');
 bindPreference('max-fps', 'maxFps', sendView);
 bindPreference('max-kbps', 'maxKbps', sendView);
 bindPreference('max-bins', 'maxBins', sendView);
+// A section's preferences back to what a browser that has never seen the page starts with.
+function resetPreferences(keys) {
+    for (const key of keys) {
+        prefs[key] = DEFAULTS[key];
+        preferences.get(key)();
+    }
+    savePrefs();
+    dirty.plot = dirty.overlay = true;
+}
+$('display-defaults').addEventListener('click', () => resetPreferences(
+    ['spectrumAttack', 'spectrumDecay', 'waterfallAttack', 'waterfallDecay', 'palette', 'fill', 'peakHold',
+     'contrast', 'range', 'top']));
+$('link-defaults').addEventListener('click', () => resetPreferences(['maxFps', 'maxKbps', 'maxBins']));
 $('peak-reset').addEventListener('click', () => {
-    if (spectrum.display) spectrum.peak = spectrum.display.slice();
+    for (const sp of spectra) if (sp.display) sp.peak = sp.display.slice();
     dirty.plot = true;
 });
 $('clear-waterfall').addEventListener('click', () => {
@@ -1303,7 +1630,8 @@ $('clear-waterfall').addEventListener('click', () => {
 });
 $('auto-levels').addEventListener('click', () => {
     if (!traceColumns.length) return;
-    const values = [...traceColumns].filter((v) => v > NO_DATA).sort((a, b) => a - b);
+    const shown = drawMode() === 'single' ? [...traceColumns] : [...traceColumns, ...traceColumns1];
+    const values = shown.filter((v) => v > NO_DATA).sort((a, b) => a - b);
     if (!values.length) return;
     const floor = values[Math.floor(values.length * 0.1)], peak = values[values.length - 1];
     prefs.top = clamp(Math.ceil((peak + 8) / 10) * 10, -160, 20);

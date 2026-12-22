@@ -1,10 +1,26 @@
 // SPDX-License-Identifier: MIT
 #include "flatten.h"
 
+#include "apart.h"
+
+#include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <map>
 #include <mutex>
 #include <stdexcept>
+
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#endif
 
 namespace {
 
@@ -133,48 +149,191 @@ double Flatten::gain_db(double x) const
     return 20 * std::log10(std::fabs(re));
 }
 
+// ---- the transforms' plans (flatten.h, flatten_plans) ------------------------------------------------
+
+namespace {
+
+// One pair for every thread: a plan is made on a buffer of its own and run on each thread's
+// (FFTW's execute for another array of the same alignment, which any number of threads may be
+// in at once). A pair that was put to use is never destroyed, since a thread may be in it; the
+// one estimated pair a process leaves behind when it moves to the measured one is two small plans.
+struct Plans {
+    fftwf_plan forward = nullptr, inverse = nullptr;
+    bool measured = false;
+};
+std::atomic<const Plans *> plans_in_use{nullptr};
+struct timespec kept_read = {0, 0};  // the kept plans' modification time when last read; with the planner held
+
+std::string kept_path(bool create)
+{
+    std::string dir;
+    if (const char *cache = getenv("XDG_CACHE_HOME"); cache && *cache) dir = cache;
+    else if (const char *home = getenv("HOME"); home && *home) dir = std::string(home) + "/.cache";
+    else return "";
+    if (create) mkdir(dir.c_str(), 0700);
+    dir += "/w1700k";
+    if (create) mkdir(dir.c_str(), 0700);
+    return dir + "/stream-fftwf-wisdom";
+}
+
+// With the planner held. Gives FFTW the kept plans if they were written since they were last
+// read; whether it did.
+bool read_kept()
+{
+    const std::string path = kept_path(false);
+    struct stat st;
+    if (path.empty() || stat(path.c_str(), &st)) return false;
+    if (st.st_mtim.tv_sec == kept_read.tv_sec && st.st_mtim.tv_nsec == kept_read.tv_nsec) return false;
+    kept_read = st.st_mtim;
+    return fftwf_import_wisdom_from_filename(path.c_str()) != 0;
+}
+
+// With the planner held. The measured pair where FFTW knows both plans, else (measure: found
+// now, however long that takes; otherwise) the estimated pair.
+Plans *plan(bool measure)
+{
+    const int n = int(Flatten::kFft);
+    fftwf_complex *on = fftwf_alloc_complex(Flatten::kFft);
+    auto pair = std::make_unique<Plans>();
+    const unsigned how = measure ? FFTW_MEASURE : FFTW_MEASURE | FFTW_WISDOM_ONLY;
+    pair->forward = fftwf_plan_dft_1d(n, on, on, FFTW_FORWARD, how);
+    pair->inverse = fftwf_plan_dft_1d(n, on, on, FFTW_BACKWARD, how);
+    pair->measured = pair->forward && pair->inverse;
+    if (!pair->measured) {
+        if (pair->forward) fftwf_destroy_plan(pair->forward);
+        if (pair->inverse) fftwf_destroy_plan(pair->inverse);
+        pair->forward = fftwf_plan_dft_1d(n, on, on, FFTW_FORWARD, FFTW_ESTIMATE);
+        pair->inverse = fftwf_plan_dft_1d(n, on, on, FFTW_BACKWARD, FFTW_ESTIMATE);
+    }
+    fftwf_free(on);
+    if (!pair->forward || !pair->inverse) throw std::runtime_error("FFTW could not plan the correction's transforms");
+    return pair.release();
+}
+
+void discard(Plans *pair)  // with the planner held; a pair never put to use
+{
+    fftwf_destroy_plan(pair->forward);
+    fftwf_destroy_plan(pair->inverse);
+    delete pair;
+}
+
+// The pair in use: from the first call on, the kept measured plans or the estimate.
+const Plans *plans()
+{
+    if (const Plans *pair = plans_in_use.load(std::memory_order_acquire)) return pair;
+    std::lock_guard<std::mutex> lock(planner);
+    if (const Plans *pair = plans_in_use.load(std::memory_order_acquire)) return pair;
+    read_kept();
+    const Plans *pair = plan(false);
+    plans_in_use.store(pair, std::memory_order_release);
+    return pair;
+}
+
+}  // namespace
+
+std::string flatten_plans::path() { return kept_path(false); }
+
+bool flatten_plans::measured() { return plans()->measured; }
+
+bool flatten_plans::refresh()
+{
+    if (plans()->measured) return true;
+    std::lock_guard<std::mutex> lock(planner);
+    if (!read_kept()) return false;
+    Plans *pair = plan(false);
+    if (!pair->measured) {
+        discard(pair);
+        return false;
+    }
+    plans_in_use.store(pair, std::memory_order_release);  // the estimated pair stays: a thread may be in it
+    return true;
+}
+
+int flatten_plans::measure()
+{
+    const std::string path = kept_path(true);
+    if (path.empty()) return 1;
+    // One process measures at a time, and each asks first whether it is still needed: several
+    // services started together (a test run) start as many of these.
+    const int held = open((path + ".lock").c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    if (held < 0) return 1;
+    if (flock(held, LOCK_EX | LOCK_NB)) return 0;
+    std::lock_guard<std::mutex> lock(planner);
+    read_kept();
+    Plans *pair = plan(false);
+    const bool kept = pair->measured;
+    discard(pair);
+    if (kept) return 0;
+    discard(plan(true));
+    read_kept();  // what another program kept meanwhile stays kept: FFTW adds a file to what it knows
+    const std::string fresh = path + ".new";
+    if (!fftwf_export_wisdom_to_filename(fresh.c_str()) || std::rename(fresh.c_str(), path.c_str())) return 1;
+    return 0;
+}
+
+bool flatten_plans::measure_in_background()
+{
+    // At the ordinary priority, whatever this process runs at: it measures by the clock.
+    return apart::run({"--measure-plans"});
+}
+
 FlattenRun::FlattenRun()
 {
     buffer_ = fftwf_alloc_complex(Flatten::kFft);
-    std::lock_guard<std::mutex> lock(planner);
-    forward_ = fftwf_plan_dft_1d(int(Flatten::kFft), buffer_, buffer_, FFTW_FORWARD, FFTW_MEASURE);
-    inverse_ = fftwf_plan_dft_1d(int(Flatten::kFft), buffer_, buffer_, FFTW_BACKWARD, FFTW_MEASURE);
-    if (!forward_ || !inverse_) throw std::runtime_error("FFTW could not plan the correction's transforms");
+    if (!buffer_) throw std::bad_alloc();
+    plans();  // planned now, not when the first block is filtered
 }
 
-FlattenRun::~FlattenRun()
+FlattenRun::~FlattenRun() { fftwf_free(buffer_); }
+
+namespace {
+
+// x[k] *= h[k] for `count` (even) complex values, interleaved real and imaginary parts.
+void multiply(fftwf_complex *x, const fftwf_complex *h, unsigned count)
 {
-    std::lock_guard<std::mutex> lock(planner);
-    fftwf_destroy_plan(forward_);
-    fftwf_destroy_plan(inverse_);
-    fftwf_free(buffer_);
+    unsigned k = 0;
+#if defined(__SSE2__)
+    // Two at a time: (a + jb)(c + jd) = (ac - bd) + j(ad + bc), as [a, a] * [c, d] + [-b, b] * [d, c].
+    const __m128 negate_even = _mm_castsi128_ps(_mm_set_epi32(0, int(0x80000000u), 0, int(0x80000000u)));
+    for (; k + 2 <= count; k += 2) {
+        const __m128 v = _mm_load_ps(x[k]), t = _mm_load_ps(h[k]);
+        const __m128 re = _mm_shuffle_ps(v, v, _MM_SHUFFLE(2, 2, 0, 0)), im = _mm_shuffle_ps(v, v, _MM_SHUFFLE(3, 3, 1, 1));
+        const __m128 swapped = _mm_shuffle_ps(t, t, _MM_SHUFFLE(2, 3, 0, 1));
+        _mm_store_ps(x[k], _mm_add_ps(_mm_mul_ps(re, t), _mm_xor_ps(_mm_mul_ps(im, swapped), negate_even)));
+    }
+#endif
+    for (; k < count; ++k) {
+        const float re = x[k][0] * h[k][0] - x[k][1] * h[k][1];
+        const float im = x[k][0] * h[k][1] + x[k][1] * h[k][0];
+        x[k][0] = re;
+        x[k][1] = im;
+    }
 }
+
+}  // namespace
 
 // Overlap-save: transform kFft inputs, multiply by the taps' transfer, transform back; the last
-// kBlock outputs are free of wrap-around. Output t (0..n) is the full convolution at t + kTaps - 1,
-// i.e. centred on input t + kDelay: zero-phase against the caller's indexing.
+// kBlock outputs are free of wrap-around: output t is the full convolution at t + kTaps - 1, i.e.
+// centred on input t + kDelay.
+void FlattenRun::filter(const Flatten &f)
+{
+    const Plans *pair = plans();
+    fftwf_execute_dft(pair->forward, buffer_, buffer_);
+    multiply(buffer_, f.transfer(), Flatten::kFft);
+    fftwf_execute_dft(pair->inverse, buffer_, buffer_);
+}
+
+// A complex sample is two floats in both the caller's arrays and FFTW's, so blocks move in and out
+// as they are.
 void FlattenRun::apply(const Flatten &f, const float *in, size_t n, float *out)
 {
-    const fftwf_complex *h = f.transfer();
     const size_t total = n + Flatten::kTaps - 1;
     for (size_t j = 0; j < n; j += Flatten::kBlock) {
-        for (unsigned k = 0; k < Flatten::kFft; ++k) {
-            const size_t i = j + k;
-            buffer_[k][0] = i < total ? in[2 * i] : 0.0f;
-            buffer_[k][1] = i < total ? in[2 * i + 1] : 0.0f;
-        }
-        fftwf_execute(forward_);
-        for (unsigned k = 0; k < Flatten::kFft; ++k) {
-            const float re = buffer_[k][0] * h[k][0] - buffer_[k][1] * h[k][1];
-            const float im = buffer_[k][0] * h[k][1] + buffer_[k][1] * h[k][0];
-            buffer_[k][0] = re;
-            buffer_[k][1] = im;
-        }
-        fftwf_execute(inverse_);
+        const size_t have = std::min<size_t>(Flatten::kFft, total - j);  // zeros beyond the input
+        std::memcpy(buffer_, in + 2 * j, have * sizeof(fftwf_complex));
+        if (have < Flatten::kFft) std::memset(buffer_ + have, 0, (Flatten::kFft - have) * sizeof(fftwf_complex));
+        filter(f);
         const size_t m = std::min<size_t>(Flatten::kBlock, n - j);
-        for (size_t k = 0; k < m; ++k) {
-            out[2 * (j + k)] = buffer_[Flatten::kTaps - 1 + k][0];
-            out[2 * (j + k) + 1] = buffer_[Flatten::kTaps - 1 + k][1];
-        }
+        std::memcpy(out + 2 * j, buffer_ + Flatten::kTaps - 1, m * sizeof(fftwf_complex));
     }
 }

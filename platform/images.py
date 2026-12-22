@@ -13,16 +13,21 @@ Outputs in platform/build/images/:
                        adds the unit's keys)
   w1700k-recovery.itb  the same kernel and DTB with the root inside the
                        initramfs, booted from RAM by the loader for recovery
-  durable.ubifs        an empty UBIFS for the `durable` partition
+  durable-<part>.ubifs an empty UBIFS for the `durable` partition, one per
+                       NAND part (its LEB and page sizes are in the image)
 
 The FITs are parsed only by our loader, so their hashes are SHA-256.
 """
 import gzip
+import hashlib
+import io
+import json
 import os
 from pathlib import Path
 import stat
 import struct
 import sys
+import tarfile
 import tempfile
 import uuid
 import zlib
@@ -38,7 +43,8 @@ import uboot
 SYSTEM_FIT = IMAGES / 'w1700k-system.itb'
 RECOVERY_FIT = IMAGES / 'w1700k-recovery.itb'
 ROOTFS = IMAGES / 'rootfs.squashfs'
-DURABLE = IMAGES / 'durable.ubifs'
+LOADER_B = IMAGES / 'w1700k-loader-b.itb'    # platform/loader/build.py
+UPDATE = IMAGES / 'w1700k-update.tar'
 BOOTSTRAP = BUILD / 'bootstrap/bootstrap.cpio.gz'
 RECOVERY_INITRD = BUILD / 'bootstrap/recovery.cpio.gz'
 BUSYBOX = BUILDROOT_OUT / 'target/bin/busybox'
@@ -185,7 +191,11 @@ def normalize_ubifs(data):
     return bytes(image)
 
 
-def durable():
+def durable_image(nand):
+    return IMAGES / nand.durable_image
+
+
+def durable(nand):
     mkfs = BUILDROOT_OUT / 'host/sbin/mkfs.ubifs'
     require(mkfs.is_file(), f'{mkfs} is missing; Buildroot builds it (BR2_PACKAGE_HOST_MTD)')
     with tempfile.TemporaryDirectory(prefix='durable-', dir=BUILD) as temporary:
@@ -195,14 +205,33 @@ def durable():
         raw = Path(temporary) / 'durable.ubifs'
         env = os.environ.copy()
         env.update(REPRODUCIBLE_ENV)
-        run([mkfs, '-U', '-r', tree, '-m', hex(partitions.PAGE_BYTES),
-             '-e', hex(partitions.LEB_BYTES), '-c', str(partitions.DURABLE_LEBS),
-             '-x', 'zstd', '-o', raw], env=env, log=LOG)
-        write_if_changed(DURABLE, normalize_ubifs(raw.read_bytes()))
+        run([mkfs, '-U', '-r', tree, '-m', hex(nand.page), '-e', hex(nand.leb),
+             '-c', str(partitions.durable_lebs(nand)), '-x', 'zstd', '-o', raw],
+            env=env, log=LOG)
+        write_if_changed(durable_image(nand), normalize_ubifs(raw.read_bytes()))
+
+
+def update_archive(root):
+    """w1700k-update.tar: what an installed unit takes over ssh in one go (init/flash --bundle):
+    the second loader and the generic root, with a manifest of their digests and of the flash
+    layout they are built for. The same bytes from the same sources: no times, no owners."""
+    files = {LOADER_B.name: LOADER_B.read_bytes(), ROOTFS.name: root}
+    manifest = {'format': 1, 'what': 'W1700K SDR update: second loader and root',
+                'partitions': {name: list(span) for name, span in partitions.GEOMETRY.items()},
+                'files': {name: {'sha256': hashlib.sha256(data).hexdigest(), 'bytes': len(data)}
+                          for name, data in files.items()}}
+    files = {'manifest.json': (json.dumps(manifest, indent=1) + '\n').encode(), **files}
+    out = io.BytesIO()
+    with tarfile.open(fileobj=out, mode='w', format=tarfile.USTAR_FORMAT) as archive:
+        for name, data in files.items():
+            info = tarfile.TarInfo(name)
+            info.size, info.mode, info.mtime = len(data), 0o644, 0
+            archive.addfile(info, io.BytesIO(data))
+    write_if_changed(UPDATE, out.getvalue())
 
 
 def main():
-    for path in (KERNEL_IMAGE, DTB, ROOTFS_IMAGE, BUSYBOX, MKIMAGE):
+    for path in (KERNEL_IMAGE, DTB, ROOTFS_IMAGE, BUSYBOX, MKIMAGE, LOADER_B):
         require(path.is_file(), f'{path} is missing; build it first (see the top-level Makefile)')
     IMAGES.mkdir(parents=True, exist_ok=True)
     root = ROOTFS_IMAGE.read_bytes()
@@ -214,8 +243,11 @@ def main():
     require(SYSTEM_FIT.stat().st_size <= partitions.FIT_VOLUME_BYTES,
             'the system FIT does not fit its volume')
     build_fit(RECOVERY_FIT, 'W1700K SDR recovery', RECOVERY_INITRD)
-    durable()
-    for path in (SYSTEM_FIT, ROOTFS, RECOVERY_FIT, DURABLE):
+    for nand in partitions.NANDS:
+        durable(nand)
+    update_archive(root)
+    for path in (SYSTEM_FIT, ROOTFS, RECOVERY_FIT, UPDATE,
+                 *(durable_image(nand) for nand in partitions.NANDS)):
         print(f'images: {path} ({path.stat().st_size} bytes)')
     return 0
 

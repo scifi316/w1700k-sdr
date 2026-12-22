@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""The SPI-NAND layout: partitions, UBI volumes and the BMT write policy.
+"""The SPI-NAND layout: the parts, partitions, UBI volumes and the BMT write policy.
 
 This is the one definition. The loader and Linux device trees carry a region
 generated from it, the BMT layer compiles a header generated from it, and the
 image build and installer size their volumes from it.
+
+The board carries one of two 512 MiB parts: the W25N04KV (2048-byte pages,
+128 KiB blocks) or, on some W1700K2s, the W25N04LV (4096-byte pages, 256 KiB
+blocks). The partitions are the same bytes on both; the UBI volumes are sized
+per part. Only the W25N04KV has been run on a unit.
 
     platform/partitions.py            # check the device trees are current
     platform/partitions.py --write    # regenerate their partition regions
@@ -16,32 +21,86 @@ partition lands on the same physical blocks whichever stage addresses it.
 import argparse
 from pathlib import Path
 import sys
+from typing import NamedTuple
 
 ROOT = Path(__file__).resolve().parents[1]
 CHIP_BYTES = 0x20000000
-BLOCK_BYTES = 0x20000
-PAGE_BYTES = 0x800
-LEB_BYTES = 0x1f000        # UBI LEB: a 128 KiB block less two 2 KiB header pages
 
-# (offset, length), ascending and contiguous over the whole chip.
+
+class Nand(NamedTuple):
+    """One SPI-NAND part the board may carry."""
+    name: str
+    id: bytes            # the READ ID bytes: maker, device
+    page: int            # main bytes per page
+    oob: int             # OOB bytes per page
+    block: int           # bytes per eraseblock (64 pages)
+    tested: bool         # run on a unit by this project
+
+    @property
+    def blocks(self):
+        return CHIP_BYTES // self.block
+
+    @property
+    def leb(self):
+        """A UBI LEB: the block less its two header pages (no subpage writes)."""
+        return self.block - 2 * self.page
+
+    @property
+    def durable_image(self):
+        """The file name of the empty `durable` UBIFS built for this part."""
+        return f'durable-{self.name.lower()}.ubifs'
+
+
+NANDS = (
+    Nand('W25N04KV', bytes.fromhex('efaa23'), 0x800, 128, 0x20000, tested=True),
+    Nand('W25N04LV', bytes.fromhex('ef8b23'), 0x1000, 256, 0x40000, tested=False),
+)
+KV = NANDS[0]
+# Every partition boundary falls on a block of every part.
+ALIGNMENT = max(nand.block for nand in NANDS)
+
+
+def nand_by_id(ident):
+    """The part with these ID bytes, or None."""
+    return next((nand for nand in NANDS if nand.id == bytes(ident)), None)
+
+
+def nand_by_geometry(page, block, oob):
+    """The part with this geometry, or None."""
+    return next((nand for nand in NANDS
+                 if (nand.page, nand.block, nand.oob) == (page, block, oob)), None)
+
+
+# (offset, length), ascending and contiguous over the whole chip. Everything of
+# ours lies in stock's first firmware slot (`tclinux`, 0x600000..0x4600000), so
+# its second slot (`tclinux_slave`, a whole copy of the stock firmware) and
+# stock's own UBI behind it are as the factory left them: `stock`.
 GEOMETRY = {
     'bootloader': (0x00000000, 0x00200000),   # vendor: BL2/BL31 and stock U-Boot
     'uenv': (0x00200000, 0x00200000),         # vendor: stock U-Boot environment
     'calibration': (0x00400000, 0x00200000),  # vendor: identity and radio calibration
-    'loader': (0x00600000, 0x00200000),       # ours: our U-Boot FIT, read by stock
-    'system': (0x00800000, 0x03000000),       # ours: UBI with environment, FIT, root
-    'durable': (0x03800000, 0x02000000),      # ours: UBI with the durable UBIFS
-    'scratch': (0x05800000, 0x16600000),      # ours: unused, never erased
+    'loader': (0x00600000, 0x00040000),       # ours: our U-Boot FIT, read by stock (256 KiB of it)
+    'loader-b': (0x00640000, 0x000c0000),     # ours: a newer U-Boot FIT, started by the first
+    'system': (0x00700000, 0x02300000),       # ours: UBI with environment, FIT, root
+    'durable': (0x02a00000, 0x01c00000),      # ours: UBI with the durable UBIFS
+    'stock': (0x04600000, 0x17800000),        # vendor: second firmware slot and stock's UBI, never written
     'reserved-bmt': (0x1be00000, 0x04200000), # vendor: BMT reserve pool
 }
 
-# Read-only partitions per stage. The loader can rewrite everything we own; Linux
-# keeps `system` and `scratch` read-only and opens `durable` only on request.
+# Read-only partitions per stage. The loader can rewrite everything we own but
+# itself: `loader`, the copy stock boots, is written only through stock U-Boot
+# (the serial console), and a loader delivered over the network goes to
+# `loader-b`, which the first one starts if it is whole and was not found
+# wanting. Linux keeps the loaders and `system` read-only and opens `durable`
+# only on request. `stock` is read-only to both, and outside what the BMT layer
+# lets them write.
 READ_ONLY = {
-    'loader': {'bootloader', 'uenv', 'calibration', 'loader', 'reserved-bmt'},
-    'linux': {'bootloader', 'uenv', 'calibration', 'loader', 'system', 'scratch',
+    'loader': {'bootloader', 'uenv', 'calibration', 'loader', 'stock', 'reserved-bmt'},
+    'linux': {'bootloader', 'uenv', 'calibration', 'loader', 'loader-b', 'system', 'stock',
               'reserved-bmt'},
 }
+# Where each stage's writes begin (they end with `durable`): the BMT write policy.
+WRITES_FROM = {'loader': 'loader-b', 'linux': 'system'}
 DEVICE_TREES = {
     'platform/linux/dts/an7581-w1700k-sdr.dts': 'linux',
     'platform/loader/an7581-w1700k-sdr-loader.dts': 'loader',
@@ -49,41 +108,66 @@ DEVICE_TREES = {
 BEGIN = '\t\t// >>> generated by platform/partitions.py; edit that, not this'
 END = '\t\t// <<< end generated partition table'
 
-# Physical block in the vendor reserve that holds the BMT transaction journal.
-# The engine checks at attach time that it is erased or holds its own journal.
-JOURNAL_PHYSICAL_BLOCK = 3847
+# The parts' worst case (NAND_MEMORG's max_bad_eraseblocks_per_lun for both).
+MAX_BAD_BLOCKS = 40
+
+
+def least_usable(nand):
+    """The fewest logical blocks the vendor tables can translate on `nand`: the
+    pool is 250 where the clamp fixes it (W25N04KV), else total*8/100 plus the
+    factory-bad blocks the scan steps over (W25N04LV), and the BBT holds the
+    factory-bad blocks below it; together at most MAX_BAD_BLOCKS."""
+    floor = nand.blocks * 8 // 100
+    return nand.blocks - (250 if floor > 250 else floor) - MAX_BAD_BLOCKS
+
+
+# The BMT transaction journal: the block after the BBT, which the vendor puts
+# on the reserve's first good block and never moves (3847 on every W25N04KV
+# seen). The engine checks at attach time that it is erased or holds its own
+# journal, and that it is neither a table nor a live replacement; it refuses
+# writes when a good block lies between the reserve's start and the BBT.
+JOURNAL_AFTER_BBT = 1
 
 # UBI. Both U-Boot and Linux reserve 20 PEBs per 1024 of the whole chip for bad
 # blocks, and four more for the layout volume, wear levelling and atomic LEB change.
-UBI_BAD_RESERVE_PEBS = CHIP_BYTES // BLOCK_BYTES * 20 // 1024
 UBI_INTERNAL_PEBS = 4
 ENV_BYTES = 0x4000
-FIT_VOLUME_LEBS = 128
+# The FIT volume holds the same bytes on both parts: 128 W25N04KV LEBs.
+FIT_VOLUME_BYTES = 128 * KV.leb
 
 
-def ubi_lebs(partition):
-    return GEOMETRY[partition][1] // BLOCK_BYTES - UBI_BAD_RESERVE_PEBS - UBI_INTERNAL_PEBS
+def ubi_bad_reserve(nand):
+    return nand.blocks * 20 // 1024
 
 
-# `system` volumes in id order: (name, type, LEBs). The root takes what is left.
-SYSTEM_VOLUMES = (
-    ('ubootenv', 'dynamic', 1),
-    ('ubootenv2', 'dynamic', 1),
-    ('fit', 'static', FIT_VOLUME_LEBS),
-    ('rootfs', 'static', ubi_lebs('system') - 2 - FIT_VOLUME_LEBS),
-)
-DURABLE_LEBS = ubi_lebs('durable')
-FIT_VOLUME_BYTES = FIT_VOLUME_LEBS * LEB_BYTES
-ROOTFS_VOLUME_BYTES = SYSTEM_VOLUMES[3][2] * LEB_BYTES
+def ubi_lebs(partition, nand):
+    return GEOMETRY[partition][1] // nand.block - ubi_bad_reserve(nand) - UBI_INTERNAL_PEBS
+
+
+def system_volumes(nand):
+    """`system` volumes in id order: (name, type, LEBs). The root takes what is left."""
+    fit = -(-FIT_VOLUME_BYTES // nand.leb)
+    return (('ubootenv', 'dynamic', 1),
+            ('ubootenv2', 'dynamic', 1),
+            ('fit', 'static', fit),
+            ('rootfs', 'static', ubi_lebs('system', nand) - 2 - fit))
+
+
+def durable_lebs(nand):
+    return ubi_lebs('durable', nand)
+
+
+# The root must fit the volume of every part.
+ROOTFS_VOLUME_BYTES = min(system_volumes(nand)[3][2] * nand.leb for nand in NANDS)
 
 
 def check_table():
-    """Contiguous, ascending, block-aligned, covering exactly the whole chip."""
+    """Contiguous, ascending, aligned to every part's blocks, covering the chip."""
     cursor = 0
     for name, (offset, length) in GEOMETRY.items():
         if offset != cursor:
             raise ValueError(f'{name} leaves a gap or overlaps at {offset:#x}')
-        if not length or length % BLOCK_BYTES or offset % BLOCK_BYTES:
+        if not length or length % ALIGNMENT or offset % ALIGNMENT:
             raise ValueError(f'{name} is not block-aligned')
         cursor = offset + length
     if cursor != CHIP_BYTES:
@@ -91,25 +175,30 @@ def check_table():
     for stage, names in READ_ONLY.items():
         if not names <= set(GEOMETRY):
             raise ValueError(f'{stage} names an unknown partition')
-    if sum(lebs for _, _, lebs in SYSTEM_VOLUMES) > ubi_lebs('system'):
-        raise ValueError('the system volumes do not fit the partition')
-    reserve_first = GEOMETRY['reserved-bmt'][0] // BLOCK_BYTES
-    if not reserve_first <= JOURNAL_PHYSICAL_BLOCK < CHIP_BYTES // BLOCK_BYTES:
-        raise ValueError('the BMT journal is outside the reserve')
+    for nand in NANDS:
+        if system_volumes(nand)[3][2] < 1:
+            raise ValueError(f'the system volumes leave no root on the {nand.name}')
+        if GEOMETRY['reserved-bmt'][0] > least_usable(nand) * nand.block:
+            raise ValueError(f'the partitions pass the vendor usable area on the {nand.name}')
 
 
-def policy_header():
-    """airoha_bmt_policy.h: the logical blocks the BMT engine may write."""
+def policy_header(first_partition='system', last_partition='durable'):
+    """airoha_bmt_policy.h: the bytes the BMT engine may write, from
+    `first_partition` to the end of `last_partition`. Linux writes only
+    `system` and `durable` (the default); our loader also the second loader
+    before them (WRITES_FROM); the restorer, `uenv` to `stock`, also writes
+    back stock's environment and the stock images over ours (and is told never
+    to touch `calibration`). The engine converts them to blocks of the part it
+    finds."""
     check_table()
-    first = GEOMETRY['system'][0] // BLOCK_BYTES
-    end = sum(GEOMETRY['scratch']) // BLOCK_BYTES
+    first = GEOMETRY[first_partition][0]
+    end = sum(GEOMETRY[last_partition])
     return ('/* Generated by platform/partitions.py; do not edit. */\n'
             '#ifndef AIROHA_BMT_POLICY_H\n#define AIROHA_BMT_POLICY_H\n'
-            f'#define BMT_WRITE_FIRST {first}u\n'
-            f'#define BMT_WRITE_END {end}u\n'
-            f'#define BMT_FAST_FIRST {first}u\n'
-            f'#define BMT_FAST_END {end}u\n'
-            f'#define BMT_JOURNAL_BLOCK {JOURNAL_PHYSICAL_BLOCK}u\n'
+            f'#define BMT_WRITE_FIRST_BYTES {first:#x}ull\n'
+            f'#define BMT_WRITE_END_BYTES {end:#x}ull\n'
+            f'#define BMT_MIN_BLOCK_BYTES {min(nand.block for nand in NANDS):#x}u\n'
+            f'#define BMT_JOURNAL_AFTER_BBT {JOURNAL_AFTER_BBT}u\n'
             '#endif\n')
 
 

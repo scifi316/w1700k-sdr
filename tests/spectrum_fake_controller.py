@@ -9,6 +9,7 @@ fake exporter can follow it the way the real stream follows the radio. Behaviour
   configure  busy "configuring", three progress events, then the new radio and stream state;
              a running stream is stopped first and started again afterwards
   start/stop the stream's running flag, and its packing: half above 160 Msps, as w1700k picks it
+  load       the radio is loaded (it is from the start, unless --unloaded)
   tune       the LO and the stream's centre frequency
   gain       AGC, or LNA and LPF steps
   filter     the analog filter, 20 to 320 MHz
@@ -36,22 +37,26 @@ def packing_for(rate):
 
 
 class Controller:
-    def __init__(self, log_path, tuning_path, progress_delay):
+    def __init__(self, log_path, tuning_path, progress_delay, unloaded=False, running=False, packing=None, channels=1):
         self.log = open(log_path, "a", buffering=1)
         self.tuning_path = tuning_path
         self.delay = progress_delay
-        self.log.write(json.dumps({"pid": os.getpid()}) + "\n")
+        self.log.write(json.dumps({"pid": os.getpid(), **({"packing": packing} if packing is not None else {})}) + "\n")
         self.lo = dict(DEFAULT_LO)
         self.state = {
             "busy": None,
             "radio": {"loaded": True, "band": 1, "rf_band": "5g", "lo_hz": self.lo[1], "sample_rate": 40000000,
                       "capture_rate": 40000000,
                       "bands_ready": [0, 1, 2]},
-            "stream": {"running": False, "packing": None, "sample_rate": 40000000, "center_hz": self.lo[1]},
+            "stream": {"running": False, "packing": None, "sample_rate": 40000000, "center_hz": self.lo[1], "channels": 1},
             "rf": {"lo_hz": self.lo[1], "agc": True, "lna": None, "lpf": None, "filter_mhz": 20,
                    "lo_range_hz": LO_RANGE[1]},
             "error": None,
         }
+        if unloaded:
+            self.state["radio"]["loaded"] = False
+        if running:
+            self.state["stream"].update(running=True, packing=packing_for(channels * 40000000), channels=channels)
 
     def emit(self, message):
         sys.stdout.write(json.dumps(message) + "\n")
@@ -62,7 +67,7 @@ class Controller:
             stream = self.state["stream"]
             temporary = self.tuning_path + ".new"
             with open(temporary, "w") as f:
-                json.dump({k: stream[k] for k in ("center_hz", "sample_rate", "running", "packing")}, f)
+                json.dump({k: stream[k] for k in ("center_hz", "sample_rate", "running", "packing", "channels")}, f)
             os.replace(temporary, self.tuning_path)
         self.emit({"event": "state", "state": copy.deepcopy(self.state)})
 
@@ -76,14 +81,24 @@ class Controller:
     def op_status(self, request):
         return {"state": copy.deepcopy(self.state)}
 
+    def op_load(self, request):
+        self.state["radio"]["loaded"] = True
+        self.publish()
+        return {}
+
     def op_start(self, request):
+        channels = request.get("channels", 1)
+        if channels not in (1, 2):
+            raise ValueError("channels: 1 or 2")
         self.state["stream"]["running"] = True
-        self.state["stream"]["packing"] = packing_for(self.state["stream"]["sample_rate"])
+        self.state["stream"]["channels"] = channels
+        self.state["stream"]["packing"] = packing_for(channels * self.state["stream"]["sample_rate"])
         self.publish()
         return {}
 
     def op_stop(self, request):
         self.state["stream"]["running"] = False
+        self.state["stream"]["channels"] = 1
         self.publish()
         return {}
 
@@ -112,6 +127,17 @@ class Controller:
         if mhz not in (20, 40, 80, 160, 320):
             raise ValueError("filter: one of 20, 40, 80, 160, 320 MHz")
         self.state["rf"]["filter_mhz"] = mhz
+        self.state["rf"]["filter_follows_rate"] = False
+        self.publish()
+        return {}
+
+    def op_filter_follow(self, request):
+        if not isinstance(request.get("on"), bool):
+            raise ValueError("filter_follow: on must be true or false")
+        rf = self.state["rf"]
+        rf["filter_follows_rate"] = request["on"]
+        if request["on"]:
+            rf["filter_mhz"] = min(320, int(self.state["stream"]["sample_rate"]) // 1000000)
         self.publish()
         return {}
 
@@ -159,8 +185,13 @@ def main():
     parser.add_argument("--log", required=True, help="append every request here, one JSON line each")
     parser.add_argument("--tuning-file", help="write the stream's tuning here on every change")
     parser.add_argument("--progress-delay", type=float, default=0.2, help="seconds between configure steps")
+    parser.add_argument("--unloaded", action="store_true", help="the radio is not loaded until a load")
+    parser.add_argument("--running", action="store_true", help="the stream is already running")
+    parser.add_argument("--channels", type=int, default=1, help="with --running: that stream's channels")
+    parser.add_argument("--packing", help="a packing set by hand, as `w1700k serve` takes it: noted in the log's first line")
     args = parser.parse_args()
-    controller = Controller(args.log, args.tuning_file, args.progress_delay)
+    controller = Controller(args.log, args.tuning_file, args.progress_delay, args.unloaded, args.running, args.packing,
+                            args.channels)
     controller.publish()
     controller.serve()
 

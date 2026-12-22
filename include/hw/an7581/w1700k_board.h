@@ -15,9 +15,12 @@
  *                        only where no factory-bad block precedes them.
  *   W1700K_LOAD_*        AN7581 physical DRAM addresses
  * Wiring is [static] from the board device tree unless tagged. Board
- * variants: FCC ID MXF-W1700K (HW labels 1.0, 1.1) and MXF-W1700K2 (HW 2.1,
- * reported with RTL8261CE PHYs and a different fan controller); nothing
- * here is verified on the W1700K2.
+ * variants: FCC ID MXF-W1700K (HW labels 1.0, 1.1) and MXF-W1700K2 (HW 2.1).
+ * The W1700K2 differs in its 10 GbE PHYs (below), its fan controller
+ * (marked NCT7512S) and, on some units, its SPI-NAND part. One W1700K2 with
+ * the W25N04KV has been installed and streamed; its RTL8261CE PHYs and NAND
+ * are [measured] there, its fan controller is not, and no W25N04LV unit has
+ * been read.
  */
 #ifndef HW_AN7581_W1700K_BOARD_H
 #define HW_AN7581_W1700K_BOARD_H
@@ -32,11 +35,14 @@
  * SoC: Airoha AN7581GT.
  * DRAM: two ESMT M16U8G16512A DDR4, 8 Gbit x16 each = 2 GiB, inferred
  *   32-bit bus [measured size; markings read from a board photograph].
- * Flash: Winbond W25N04KV, 512 MiB SPI-NAND [measured geometry].
+ * Flash: Winbond W25N04KV, 512 MiB SPI-NAND [measured geometry]; a W25N04LV
+ *   on some W1700K2s (below).
  * Radio: MediaTek MT7996 on PCIe (two host interfaces, below).
- * 10GbE PHYs: two Realtek RTL8261N (10GBASE-T).
+ * 10GbE PHYs: two Realtek RTL8261N (10GBASE-T) on the W1700K, two RTL8261CE
+ *   on the W1700K2 [measured on one unit].
  * Board monitor: Nuvoton fan/thermal controller on I2C0 at 0x2e (marked
- *   NCT7511Y; the device tree binds the NCT7802 driver).
+ *   NCT7511Y; NCT7512S on the W1700K2; the device tree binds the NCT7802
+ *   driver, whose device-tree probe checks no chip ID).
  */
 #define W1700K_DRAM_BYTES               0x80000000u
 #define W1700K_I2C0_HWMON_ADDR          0x2eu
@@ -47,9 +53,29 @@
 /* ======================================================================== */
 
 /* UART1 (AN7581_UART1_BASE), Linux ttyS0, 115200 8N1, on the dedicated
- * uart1_txd/uart1_rxd pads. The reference board tree also enables UART2 and
- * HSUART3; what they connect to is not established. */
+ * uart1_txd/uart1_rxd pads. The reference board tree also enables UART2 (the
+ * low-power radio, below) and HSUART3 (the GPS receiver, 921600 8N1 [measured],
+ * platform/README.md); ours leaves both disabled as built, and the loader
+ * enables each at a boot where the unit's owner keeps what is on it switched on. */
 #define W1700K_CONSOLE_BAUD             115200u
+
+/* ======================================================================== */
+/* The low-power radio: Silicon Labs EFR32MG21A010F512 (W1700K only)        */
+/* ======================================================================== */
+
+/* Marked "MG21 / A010HI" at U8 beside a 38.4 MHz crystal [FCC internal
+ * photograph]; Bluetooth LE and 802.15.4, 10 dBm, a printed antenna of its
+ * own. On UART2 (AN7581 `serial@1fbf0300`, pads gpio35 and gpio42), no flow
+ * control, 115200 8N1. [measured, one unit, hardware 2.1: a BGAPI Bluetooth
+ * NCP, stack 6.2.0 build 212, answers there. Before our kernel patch 0015 the
+ * Airoha 8250 driver gave 115200 on this port only when asked for 230400.] */
+#define W1700K_EFR32_BAUD               115200u
+/* RESETn, low for reset; the chip pulls it high. [measured: a pulse brings its
+ * boot event; held by the loader it stays silent through the kernel's start.] */
+#define W1700K_EFR32_RESET_GPIO         24u
+/* The bootloader's line (EFR32 PB0), low across a reset for its Gecko
+ * bootloader (2.3.2). [measured] Never driven by our system. */
+#define W1700K_EFR32_BOOTLOADER_GPIO    25u
 
 /* ======================================================================== */
 /* PCIe: the MT7996                                                         */
@@ -96,6 +122,13 @@
  *   by the reference device tree.
  * The PHYs need the "rtl8261n.bin" patch (1,437 records) at their first
  * probe [measured].
+ * W1700K2: RTL8261CEs (PHY ID 0x001cc899, sub-model 0x00) at the same MDIO
+ *   addresses, with the same reset GPIOs and the same inverted lanes [measured
+ *   on one unit; the 2.1's stock boot log names "rtl8261ce" and swaps the
+ *   SerDes P/N]. Their driver loads "rtl_nic/rtl8261c.bin" (Realtek,
+ *   linux-firmware) when the PHY is first configured and applies the lane
+ *   polarity from the device tree itself [static]. The kernel picks the driver
+ *   by PHY ID, so one device tree and one kernel serve both variants.
  * HAZARD: if the first PHY probe fails (patch not yet available), the error
  *   path holds both PHYs in reset (GPIO 31/46 low) and they never bind again
  *   until reboot [measured]. Build the patch into the kernel image.
@@ -121,7 +154,9 @@
 /* MDIO pins (mux "mdio" = GPIO 1/2); GPIO 2 is also configured output-high. */
 #define W1700K_GPIO_MDIO_MDC            1u
 #define W1700K_GPIO_MDIO_MDIO           2u
-/* Front LEDs, all active-low. */
+/* Front LEDs, all active-low. The four status emitters share one lens; each lights its colour
+ * when its pin is low, and all four dim under the SoC's waveform generators (GPIO flash mode,
+ * map entry 8 + (gpio & 7): kernel/w1700k_sdr/led.c) [measured by eye on a unit]. */
 #define W1700K_GPIO_LED_LAN3_GREEN      9u
 #define W1700K_GPIO_LED_LAN3_YELLOW     10u
 #define W1700K_GPIO_LED_STATUS_GREEN    17u
@@ -155,6 +190,8 @@
 /*
  * W25N04KV geometry [measured]: 2048-byte pages + 128-byte OOB, 64 pages per
  * 128 KiB eraseblock, 4096 blocks, 512 MiB.
+ * Some W1700K2 units carry a W25N04LV instead (ID 0xef 0x8b 0x23) [static,
+ * never read on a unit]: see W1700K_NAND_LV_* below.
  * Bus: up to 50 MHz, commands 1-bit, reads 2-bit [static].
  * ECC: on-die, 8 bits per 512-byte step; the SoC's ECC and AutoFDM are off
  * [static]. ECC-protected free OOB ("AUTO"): 4 x 14 bytes at OOB offsets 2,
@@ -169,6 +206,14 @@
  * ~10 single-bit flips (~1 per 429 Mbit), each alone in its 512-byte ECC
  * step, none in OOB [measured]. Compare raw images per ECC step against the
  * part's strength, not by hash.
+ * Raw reads also carry the chip's stable errors, about 50 wrong bits per chip
+ * that the on-die ECC corrects on every normal read; uncorrected, a raw image
+ * fails stock's own kernel SHA-1 and squashfs checks [measured]. On-die ECC:
+ * step k's 13 parity bytes at OOB 64 + 16k, an affine function of its 512 data
+ * bytes; step 3 also covers its spare, where page 0 of a written block keeps a
+ * counter at OOB 60-63 [measured]. So init/ backups are not raw images: they
+ * hold the vendor-logical data read with the ECC on, 0 to the reserve
+ * (446 MiB).
  */
 #define W1700K_NAND_PAGE_BYTES          2048u
 #define W1700K_NAND_OOB_BYTES           128u
@@ -184,6 +229,24 @@
 #define W1700K_NAND_SPI_MAX_HZ          50000000u
 #define W1700K_NAND_RAW_IMAGE_BYTES     570425344u
 
+/*
+ * W25N04LV geometry [static: OpenWrt PR #25532 from a 2.1 owner, Rockchip's
+ * and Nuvoton's winbond tables; never read on a unit by this project]:
+ * 4096-byte pages + 256-byte OOB, 64 pages per 256 KiB eraseblock, 2048
+ * blocks, one plane, 512 MiB; 8-bit on-die ECC per 512-byte step with the
+ * W25N04KV's status bits. Spare layout taken as the W25N04KV's doubled: eight
+ * 16-byte groups, user bytes 2-15 of each free and ECC-protected (112 bytes),
+ * step k's 13 parity bytes at OOB 128 + 16k. A raw whole-chip image is the
+ * same 570,425,344 bytes.
+ */
+#define W1700K_NAND_LV_PAGE_BYTES       4096u
+#define W1700K_NAND_LV_OOB_BYTES        256u
+#define W1700K_NAND_LV_PAGES_PER_BLOCK  64u
+#define W1700K_NAND_LV_BLOCK_BYTES      0x40000u
+#define W1700K_NAND_LV_BLOCKS           2048u
+#define W1700K_NAND_LV_OOB_FREE(n)      (2u + 16u * (n)) /* n = 0..7, 14 bytes each */
+#define W1700K_NAND_LV_OOB_PARITY(n)    (128u + 16u * (n)) /* n = 0..7, 13 bytes */
+
 /* Vendor BBT/BMT values for this part (formulas in snfi.h): scan target 327
  * good blocks, ceiling 512, pool clamped to 250, so the reserve starts at
  * block 3846 (0x1e0c0000); the stock kernel publishes 3584 blocks
@@ -192,6 +255,16 @@
 #define W1700K_BMT_POOL_BLOCKS          250u
 #define W1700K_BMT_SYSTEM_BLOCKS        3846u
 #define W1700K_BMT_USER_BLOCKS          3584u
+
+/* The W25N04LV under the same vendor rules [inferred: the rule is read from
+ * stock U-Boots that do not know the part]: scan target 163, ceiling 256, no
+ * clamp in practice, so the pool is 163 plus the factory-bad blocks among the
+ * top 163 good ones and differs per unit; the BMT checksum covers that many
+ * entries. The stock kernel would publish 1792 blocks (0x1c000000). With at
+ * most 40 bad blocks, at least 1845 blocks translate, above the 1784 that
+ * reach the end of `stock` (0x1be00000). */
+#define W1700K_BMT_LV_POOL_LEAST        163u
+#define W1700K_BMT_LV_USER_BLOCKS       1792u
 
 /* ======================================================================== */
 /* NAND partition maps (vendor-logical offsets)                             */
@@ -213,15 +286,19 @@
 #define W1700K_NAND_RESERVE_SIZE        0x04200000u
 
 /* Project map: the first three windows and the reserve stay vendor-owned and
- * read-only; the chainloaded U-Boot occupies the start of stock tclinux. */
-#define W1700K_NAND_LOADER              0x00600000u /* 2 MiB */
-#define W1700K_NAND_LOADER_SIZE         0x00200000u
-#define W1700K_NAND_SYSTEM              0x00800000u /* UBI: FIT, rootfs, env */
-#define W1700K_NAND_SYSTEM_SIZE         0x03000000u
-#define W1700K_NAND_DURABLE             0x03800000u /* UBI, writable */
-#define W1700K_NAND_DURABLE_SIZE        0x02000000u
-#define W1700K_NAND_SCRATCH             0x05800000u
-#define W1700K_NAND_SCRATCH_SIZE        0x16600000u
+ * read-only; the chainloaded U-Boot occupies the start of stock tclinux, and
+ * everything of ours ends where stock tclinux does, so tclinux_slave and
+ * stock's UBI behind it are never written. */
+#define W1700K_NAND_LOADER              0x00600000u /* 256 KiB: what stock reads and boots */
+#define W1700K_NAND_LOADER_SIZE         0x00040000u
+#define W1700K_NAND_LOADER_B            0x00640000u /* 768 KiB: a newer loader, started by the first */
+#define W1700K_NAND_LOADER_B_SIZE       0x000c0000u
+#define W1700K_NAND_SYSTEM              0x00700000u /* UBI: FIT, rootfs, env */
+#define W1700K_NAND_SYSTEM_SIZE         0x02300000u
+#define W1700K_NAND_DURABLE             0x02a00000u /* UBI, writable */
+#define W1700K_NAND_DURABLE_SIZE        0x01c00000u
+#define W1700K_NAND_STOCK               0x04600000u /* tclinux_slave and stock's UBI */
+#define W1700K_NAND_STOCK_SIZE          0x17800000u
 
 /* OpenWrt's layout for comparison: chainloader 0x600000 (1 MiB), one UBI
  * 0x700000..0x1be00000. Its UBI "factory" volume (EEPROM at +0, 0x1e00
