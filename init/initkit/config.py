@@ -17,11 +17,14 @@ import partitions  # noqa: E402  the NAND layout shared with the platform build
 
 IMAGES = ROOT / 'platform/build/images'
 LOADER = IMAGES / 'w1700k-loader.itb'
+LOADER_B = IMAGES / 'w1700k-loader-b.itb'      # the same build, for `loader-b` (updates over ssh)
+UPDATE = IMAGES / 'w1700k-update.tar'           # the second loader and the root, for init/flash --bundle
 DUMPER = IMAGES / 'w1700k-dumper.itb'
 SYSTEM_FIT = IMAGES / 'w1700k-system.itb'
 RECOVERY_FIT = IMAGES / 'w1700k-recovery.itb'
 ROOTFS = IMAGES / 'rootfs.squashfs'
-DURABLE = IMAGES / 'durable.ubifs'
+# One empty durable UBIFS per NAND part (platform/partitions.py NANDS).
+DURABLES = tuple(IMAGES / nand.durable_image for nand in partitions.NANDS)
 # unsquashfs and mksquashfs, built by Buildroot, make the per-unit root.
 SQUASHFS_TOOLS = ROOT / 'platform/build/buildroot/host/bin'
 
@@ -40,6 +43,10 @@ DEFAULTS = {
     # port behind the redirect that init/host/tftp-forward installs; runs as root
     # listen on 69 itself.
     'stock_port': 7071,
+    # How stock U-Boot gets our first image: 'tftp' (it fetches from UDP 69), or
+    # 'serial' (its `loadb` over the console: slower, but no port 69, no root and
+    # no redirect).
+    'stock_transport': 'tftp',
     # Our U-Boot fetches from this unprivileged port (its `tftpdstp`).
     'transfer_port': 7070,
     # The public key allowed to log in as root over SSH.
@@ -56,6 +63,9 @@ def load(path=CONFIG_FILE):
         if unknown:
             raise SystemExit(f'{path}: unknown setting(s): {", ".join(unknown)}')
         settings.update(loaded)
+        if settings['stock_transport'] not in ('tftp', 'serial'):
+            raise SystemExit(f'{path}: stock_transport is "tftp" or "serial", not '
+                             f'{settings["stock_transport"]!r}')
     if os.geteuid() == 0:
         settings['stock_port'] = 69
     return settings
@@ -71,6 +81,12 @@ def add_arguments(parser, settings):
                         help='address the unit uses in U-Boot (default: %(default)s)')
     parser.add_argument('--stock-port', type=int, default=settings['stock_port'],
                         help='UDP port serving stock U-Boot (default: %(default)s)')
+    parser.add_argument('--stock-transport', choices=('tftp', 'serial'),
+                        default=settings['stock_transport'],
+                        help='how stock U-Boot gets our first image: tftp, which it '
+                             'fetches from UDP 69, or serial, its loadb over the console '
+                             '(slower; needs neither port 69 nor root) '
+                             '(default: %(default)s)')
     parser.add_argument('--transfer-port', type=int, default=settings['transfer_port'],
                         help='UDP port serving our U-Boot (default: %(default)s)')
     parser.add_argument('--data-dir', type=Path, default=Path(settings['data_dir']),
@@ -100,6 +116,10 @@ def pick_unit(data_dir, serial=None):
         raise SystemExit('name the unit with --unit SERIAL; known units: '
                          + (', '.join(units) or 'none'))
     return units[0]
+
+
+def durable(nand):
+    return IMAGES / nand.durable_image
 
 
 def require_images(*paths):

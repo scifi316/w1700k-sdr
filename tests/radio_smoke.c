@@ -12,7 +12,10 @@
  *                                DCOC) and CAPTURE, the same RATEs and DCOC, then SELECT band 1
  *   radio_smoke rfctl A B C ...  the RF command builder's program of each RF op {A, B, C}, with die
  *                                0's RC code set as a bring-up leaves it (RFCTL_RC_CODE)
+ *   radio_smoke rfctl-rc=N ...   the same on a die whose RC code is N
  *   radio_smoke rfctl-uncal ...  the same before any bring-up (no RC code)
+ *   radio_smoke arm one|two      what arming and disarming a stream writes (stream_arm.c), for one
+ *                                capture path or for both
  *
  * Each band at its default (host/w1700k/radio.py DEFAULT_BANDS): band 0 at an LO of 2442 MHz and
  * 160 MHz, band 1 at 5250 MHz and 160 MHz, band 2 at 6105 MHz and 320 MHz.
@@ -41,6 +44,7 @@
 #include "radio.h"
 #include "radio_cmd.h"
 #include "rfctl.h"
+#include "stream_arm.h"
 #include "tests/mock.h"
 
 uint32_t radio_command(uint32_t op, const uint32_t *arg, uint32_t *state);
@@ -69,6 +73,14 @@ static void presets(void)
 	mock_preset(MT7996_CBTOP_HW_REV, CBTOP_HW_REV_E2);
 	mock_preset(MT7996_CBTOP_PAD_GPIO, HW_PREP(CBTOP_PAD_GPIO_ADIE_COMB, CBTOP_PAD_GPIO_ADIE_COMB_677));
 	mock_preset(MT7996_CBTOP_XO_STA, HW_PREP(CBTOP_XO_STA_READY, CBTOP_XO_STA_READY_VAL));
+	/* As reset leaves it: transmit and receive both disabled. A mock that starts the word at 0
+	 * shows a read-modify-write that keeps "transmit enabled" as readily as one that keeps it
+	 * disabled. RADIO_SMOKE_ARB_SCR gives the word another start, for the test that something
+	 * else had enabled transmit. */
+	const char *start = getenv("RADIO_SMOKE_ARB_SCR");
+
+	for (uint32_t band = 0; band < RADIO_BANDS; band++)
+		mock_preset(MT7996_LMAC_ARB_SCR(band), start ? (uint32_t)strtoul(start, NULL, 0) : MT7996_LMAC_ARB_SCR_CAL);
 }
 
 static void command(const char *name, uint32_t op, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3)
@@ -123,10 +135,10 @@ static int radio(const char *eeprom, int steps)
 	return mock_finish();
 }
 
-static int rfctl(int argc, char **argv, int cal)
+static int rfctl(int argc, char **argv, int rc_code)
 {
-	if (cal) {
-		radio_cal.rc_code[0] = RFCTL_RC_CODE;
+	if (rc_code >= 0) {
+		radio_cal.rc_code[0] = (uint32_t)rc_code;
 		radio_cal.rc_valid = 1u << 0;
 	}
 	for (int i = 0; i + 2 < argc; i += 3) {
@@ -143,12 +155,27 @@ static int rfctl(int argc, char **argv, int cal)
 	return 0;
 }
 
+/* The capture route and ICAP0 around a stream, for one path or for two: every access printed
+ * (the mock's free run), the arm's before the line "disarm" and the disarm's after it. */
+static int arm(int two_paths)
+{
+	mock_open("-");
+	stream_arm(two_paths);
+	printf("disarm\n");
+	stream_disarm();
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
+	if (argc == 3 && !strcmp(argv[1], "arm"))
+		return arm(!strcmp(argv[2], "two"));
 	if (argc >= 2 && !strcmp(argv[1], "rfctl"))
-		return rfctl(argc - 2, argv + 2, 1);
+		return rfctl(argc - 2, argv + 2, RFCTL_RC_CODE);
+	if (argc >= 2 && !strncmp(argv[1], "rfctl-rc=", 9))
+		return rfctl(argc - 2, argv + 2, atoi(argv[1] + 9));
 	if (argc >= 2 && !strcmp(argv[1], "rfctl-uncal"))
-		return rfctl(argc - 2, argv + 2, 0);
+		return rfctl(argc - 2, argv + 2, -1);
 	if (argc != 3 || (strcmp(argv[2], "steps") && strcmp(argv[2], "commands"))) {
 		fprintf(stderr, "usage: radio_smoke EEPROM steps|commands, or radio_smoke rfctl A B C ...\n");
 		return 2;

@@ -39,6 +39,20 @@
 &en7581_pinctrl {
 	gpio-ranges = <&en7581_pinctrl 0 13 50>;
 
+	uart2_pins: uart2-pins {
+		mux {
+			function = "uart";
+			groups = "uart2";
+		};
+	};
+
+	hsuart_pins: hsuart-pins {
+		mux {
+			function = "uart";
+			groups = "hsuart";
+		};
+	};
+
 	mdio_pins: mdio-pins {
 		mux {
 			function = "mdio";
@@ -146,6 +160,36 @@
 /* The ATF, NPU firmware and QDMA reservations of the SoC include stay; the
  * Wi-Fi-only NPU pools are left out. Auxiliary UARTs stay disabled.
  */
+
+/* The W1700K's low-power radio (an EFR32MG21) is on UART2. As built the port is disabled, so
+ * that its pads stay plain GPIO and no program can open it; the loader enables it in the tree
+ * it hands over, on a W1700K whose owner keeps the radio on (`efr32_give` in its environment).
+ */
+&uart2 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&uart2_pins>;
+};
+
+/* The W1700K's GPS receiver (an AG3352) is on the high-speed UART. As built the port is
+ * disabled, as the radio's is, and the loader enables it in the tree it hands over only at a
+ * boot where the unit's owner keeps the receiver on (platform/loader: gps_pass, gps_give).
+ * The high-speed UART's divider has twice the clock of the others (patches/0015 goes by the
+ * compatible), and 14745600 is what lets 921600, the receiver's speed, be asked for. */
+&hsuart3 {
+	compatible = "airoha,an7581-hsuart", "airoha,en7523-uart";
+	clock-frequency = <14745600>;
+	pinctrl-names = "default";
+	pinctrl-0 = <&hsuart_pins>;
+};
+
+/* So that the radio's port is /dev/ttyS1 and the receiver's /dev/ttyS2 wherever they are
+ * there, whatever else is enabled. */
+/ {
+	aliases {
+		serial1 = &uart2;
+		serial2 = &hsuart3;
+	};
+};
 &snfi {
 	status = "okay";
 };
@@ -178,24 +222,30 @@
 
 		loader@600000 {
 			label = "loader";
-			reg = <0x00600000 0x00200000>;
+			reg = <0x00600000 0x00040000>;
 			read-only;
 		};
 
-		system@800000 {
+		loader-b@640000 {
+			label = "loader-b";
+			reg = <0x00640000 0x000c0000>;
+			read-only;
+		};
+
+		system@700000 {
 			label = "system";
-			reg = <0x00800000 0x03000000>;
+			reg = <0x00700000 0x02300000>;
 			read-only;
 		};
 
-		durable@3800000 {
+		durable@2a00000 {
 			label = "durable";
-			reg = <0x03800000 0x02000000>;
+			reg = <0x02a00000 0x01c00000>;
 		};
 
-		scratch@5800000 {
-			label = "scratch";
-			reg = <0x05800000 0x16600000>;
+		stock@4600000 {
+			label = "stock";
+			reg = <0x04600000 0x17800000>;
 			read-only;
 		};
 
@@ -208,10 +258,12 @@
 	};
 };
 
-/* The two 10 GbE ports, wired as in OpenWrt: RTL8261N PHYs on the switch MDIO
- * bus over USXGMII, polarity inverted both ways. GDM2 is OpenWrt's wan
- * (PHY 8), GDM4 its lan2 (PHY 5). The PHY needs the rtl8261n.bin patch that
- * the kernel has built in.
+/* The two 10 GbE ports, wired as in OpenWrt: RTL8261N PHYs (W1700K) or
+ * RTL8261CE PHYs (W1700K2) on the switch MDIO bus over USXGMII, polarity
+ * inverted both ways on both. GDM2 is OpenWrt's wan (PHY 8), GDM4 its lan2
+ * (PHY 5). The generic C45 compatible lets the kernel pick the driver by the
+ * PHY's ID; each needs its firmware file (rtl8261n.bin, rtl_nic/rtl8261c.bin),
+ * both of which the kernel has built in.
  */
 &pon_pcs {
 	status = "okay";

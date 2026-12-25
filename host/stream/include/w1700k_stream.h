@@ -20,6 +20,15 @@
  *
  * The service publishes slots in index order. `newest` is the frontier: every slot of the run
  * below it is final. Read run and newest together with w1700k_stream_position().
+ *
+ * Channels (version 2). A run is of one channel or of two: two receive chains of one band,
+ * sampled at the same instants (the radio's two capture paths). A run's channels do not change;
+ * read them with the run, w1700k_stream_layout(). A slot of a two-channel run holds
+ * W1700K_STREAM_SLICE / 2 sample times, laid out by channel: channel 0's samples, then channel
+ * 1's, sample k of each taken at the same instant (w1700k_stream_channel()). One tag covers the
+ * slot, so an event or a loss is the same for both channels. A one-channel run is laid out as
+ * in version 1. A reader that knows only one channel must refuse two (it would read two signals
+ * end to end as one), which is why the version changed.
  */
 #ifndef W1700K_STREAM_H
 #define W1700K_STREAM_H
@@ -35,7 +44,8 @@
 
 #define W1700K_STREAM_NAME		"/w1700k-stream"
 #define W1700K_STREAM_MAGIC		0x4d525453u	/* "STRM" */
-#define W1700K_STREAM_VERSION		1u
+#define W1700K_STREAM_VERSION		2u
+#define W1700K_STREAM_MAX_CHANNELS	2u
 #define W1700K_STREAM_SLICE		2048u		/* complex samples per slot */
 #define W1700K_STREAM_FULL_SCALE	8192		/* the radio's 14-bit full scale */
 #define W1700K_STREAM_HEADER_BYTES	4096u
@@ -53,7 +63,11 @@ struct w1700k_stream_header {
 	uint64_t tags_offset, samples_offset, total_bytes;
 	uint64_t service_pid;
 	uint64_t heartbeat_ns;		/* CLOCK_MONOTONIC, refreshed about every 100 ms */
-	uint64_t reserved0[8];
+	uint64_t receive_cpu;		/* 1 + the CPU that takes every datagram of the stream's interface,
+					 * where one CPU does (an adapter with one receive queue): a
+					 * consumer does well to keep its threads off it, as the service
+					 * keeps its own; 0: none */
+	uint64_t reserved0[7];
 
 	/* the published position */
 	uint64_t position_seq;		/* odd while the service writes run and newest */
@@ -61,11 +75,15 @@ struct w1700k_stream_header {
 	uint64_t newest;		/* slots of the run below this are final */
 	uint64_t run_started_ns, last_any_ns;	/* CLOCK_MONOTONIC */
 	uint64_t received;		/* the newest completion received + 1 (ahead of newest) */
-	uint64_t reserved1[10];
+	uint64_t run_channels;		/* the run's channels, 1 or 2; written with run and newest */
+	uint64_t reserved1[9];
 
 	/* counters since the service started */
 	uint64_t datagrams, bytes;
 	uint64_t slices, packed, events, lost;	/* completions filed: samples (packed among them), events, lost */
+	/* pieces: slices sent as several datagrams of which not all arrived. bad: datagrams that are
+	 * not the stream's: a wrong magic or length, an index far ahead of where the stream is, or
+	 * (with --unit) another sender */
 	uint64_t pieces, bad, late, before_start, duplicates, socket_drops;
 	/* the export's integrity: raw slices with spare bits set (words), and slices or 32-byte lines
 	 * equal to the same slice or line one lap (128 completions) earlier: a capture or packer
@@ -74,7 +92,10 @@ struct w1700k_stream_header {
 	uint64_t flattened, saturated;	/* slices the correction produced; samples clipped to int16 */
 	uint64_t overruns;		/* of the lost: arrived, but overwritten in the service's receive
 					 * ring before it was published (the service fell behind) */
-	uint64_t reserved2[12];
+	uint64_t reduced;		/* of the slices: sent with fewer bits than 14 per component */
+	uint64_t suspect;		/* of a split stream's radio chunks: beside a slice louder than their
+					 * shift holds, so samples in them may have wrapped (counted, not dropped) */
+	uint64_t reserved2[10];
 
 	/* control: written by consumers, read by the service */
 	uint64_t restart_requests;	/* +1: the next completion starts a new run */
@@ -82,7 +103,10 @@ struct w1700k_stream_header {
 	uint64_t radio_sample_rate;	/* samples/s; 0: unknown */
 	uint64_t radio_capture_rate;	/* samples/s before the stream (640/2: 640e6); 0: unknown */
 	uint64_t radio_filter_hz;	/* the analog filter's width; 0: unknown */
-	uint64_t reserved3[11];
+	uint64_t radio_channels;	/* 2: the stream is of two channels (0, 1: of one). Whoever starts a
+					 * stream writes it first; a change makes the next completion start
+					 * a new run, so no run is of both. radio_sample_rate is a channel's */
+	uint64_t reserved3[10];
 
 	/* the service's view of the control */
 	uint64_t flatten_active;	/* the correction applies to the slices being published */
@@ -122,6 +146,36 @@ static inline void w1700k_stream_position(const struct w1700k_stream_header *h, 
 	} while ((s0 & 1) || s0 != s1);
 }
 
+/* run, newest and the run's channels (1 or 2), read consistently. */
+static inline void w1700k_stream_layout(const struct w1700k_stream_header *h, uint64_t *run, uint64_t *newest,
+					unsigned *channels)
+{
+	uint64_t s0, s1, c;
+
+	do {
+		s0 = w1700k_stream_load(&h->position_seq);
+		*run = w1700k_stream_load(&h->run);
+		*newest = w1700k_stream_load(&h->newest);
+		c = w1700k_stream_load(&h->run_channels);
+		s1 = w1700k_stream_load(&h->position_seq);
+	} while ((s0 & 1) || s0 != s1);
+	*channels = c == 2 ? 2 : 1;
+}
+
+/* Sample times in a slot of a run of `channels` channels. */
+static inline unsigned w1700k_stream_slice_samples(unsigned channels)
+{
+	return W1700K_STREAM_SLICE / (channels == 2 ? 2 : 1);
+}
+
+/* Channel `channel`'s samples in slot `index` of a run of `channels` channels: int16 I, Q pairs,
+ * w1700k_stream_slice_samples(channels) of them. */
+static inline int16_t *w1700k_stream_channel(const struct w1700k_stream_header *h, uint64_t index,
+					     unsigned channel, unsigned channels)
+{
+	return w1700k_stream_slice(h, index) + (size_t)channel * w1700k_stream_slice_samples(channels) * 2;
+}
+
 static inline uint64_t w1700k_stream_now_ns(void)
 {
 	struct timespec t;
@@ -136,11 +190,27 @@ static inline int w1700k_stream_alive(const struct w1700k_stream_header *h)
 	return w1700k_stream_now_ns() - w1700k_stream_load(&h->heartbeat_ns) < 1000000000ull;
 }
 
+/* The ring a header describes lies inside an object of `size` bytes: a power of two slices, the
+ * tags after the header and before the samples, the samples to the end at most. */
+static inline int w1700k_stream_layout_ok(uint64_t slices, uint64_t tags, uint64_t samples, uint64_t size)
+{
+	return slices && !(slices & (slices - 1)) && slices <= size / (W1700K_STREAM_SLICE * 4) &&
+	       !(tags & 7) && !(samples & 1) && tags >= W1700K_STREAM_HEADER_BYTES && tags <= samples &&
+	       slices * 8 <= samples - tags && samples <= size &&
+	       slices * (W1700K_STREAM_SLICE * 4) <= size - samples;
+}
+
 /*
  * Maps the service's shared memory (name NULL: W1700K_STREAM_NAME); `writable` for a consumer that
  * writes the control words. Returns NULL with errno set: ENOENT while no service has created it,
- * EPROTO for another layout. *bytes receives the mapping's length (for munmap), *inode the
- * object's inode (a restarted service creates a new one).
+ * EPROTO for another layout, EACCES for an object that is not the caller's own. *bytes receives the
+ * mapping's length (for munmap), *inode the object's inode (a restarted service creates a new one).
+ *
+ * The name is one any user of the host can create an object under. What is read from the object
+ * is trusted (the samples are taken for the radio's, the offsets are used to index it), so it has
+ * to be this user's and writable by nobody else, as the service creates it (0600): then nothing
+ * but this user's own programs wrote the layout that the accessors above read. The layout is
+ * checked against the object's size all the same, once, here.
  */
 static inline struct w1700k_stream_header *w1700k_stream_open(const char *name, int writable, size_t *bytes,
 							      uint64_t *inode)
@@ -151,7 +221,16 @@ static inline struct w1700k_stream_header *w1700k_stream_open(const char *name, 
 
 	if (fd < 0)
 		return NULL;
-	if (fstat(fd, &st) || (size_t)st.st_size < W1700K_STREAM_HEADER_BYTES) {
+	if (fstat(fd, &st)) {
+		close(fd);
+		return NULL;
+	}
+	if (st.st_uid != geteuid() || (st.st_mode & 022)) {
+		close(fd);
+		errno = EACCES;
+		return NULL;
+	}
+	if ((size_t)st.st_size < W1700K_STREAM_HEADER_BYTES) {
 		close(fd);
 		errno = EPROTO;
 		return NULL;
@@ -162,7 +241,8 @@ static inline struct w1700k_stream_header *w1700k_stream_open(const char *name, 
 	if (h == MAP_FAILED)
 		return NULL;
 	if (h->magic != W1700K_STREAM_MAGIC || h->version != W1700K_STREAM_VERSION ||
-	    h->slice_samples != W1700K_STREAM_SLICE || h->total_bytes != (uint64_t)st.st_size) {
+	    h->slice_samples != W1700K_STREAM_SLICE || h->total_bytes != (uint64_t)st.st_size ||
+	    !w1700k_stream_layout_ok(h->ring_slices, h->tags_offset, h->samples_offset, (uint64_t)st.st_size)) {
 		munmap(h, (size_t)st.st_size);
 		errno = EPROTO;
 		return NULL;

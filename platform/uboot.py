@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
-"""Shared steps of the two U-Boot builds (loader and dumper) and of mkimage."""
+"""Shared steps of the U-Boot builds (loader, dumper, restorer) and of mkimage."""
 from pathlib import Path
+import shutil
 import struct
 
 from buildlib import (BUILD, CROSS_COMPILE, LOGS, MKIMAGE, SRC, apply_patches, build_env,
@@ -13,13 +14,14 @@ ENTRY = 0x80200000           # where stock and our loader place the payload
 FDT_LOAD = 0x82000000
 RAM_END = 0x100000000
 SHARED_PATCHES = sorted((Path(__file__).resolve().parent / 'patches').glob('*.patch'))
-# The board support patch (entry address, single 2 GiB DRAM bank) both images use.
+# The board support patch (entry address, single 2 GiB DRAM bank) every image uses.
 BOARD_PATCH = (Path(__file__).resolve().parent /
                'loader/patches/0001-w1700k-sdr-entry-and-dram.patch')
 
 
-def prepare(name, patches, files):
-    """A U-Boot tree with `patches` applied and `files` ({dest: source}) copied in."""
+def prepare(name, patches, files, policy=None):
+    """A U-Boot tree with `patches` applied, `files` ({dest: source}) copied in and
+    the BMT write policy header (`policy`, default our loader's) generated."""
     src = SRC / f'u-boot-{name}'
     stamp = patch_stamp(patches) + sources()['u-boot']['sha256']
     if not prepared(src, stamp):
@@ -29,7 +31,8 @@ def prepare(name, patches, files):
         mark_prepared(src, stamp)
     for dest, source in files.items():
         copy_if_changed(source, src / dest)
-    write_if_changed(src / 'drivers/mtd/nand/airoha_bmt_policy.h', partitions.policy_header())
+    write_if_changed(src / 'drivers/mtd/nand/airoha_bmt_policy.h',
+                     policy or partitions.policy_header())
     return src
 
 
@@ -45,10 +48,15 @@ def build(name, src, defconfig):
 
 
 def mkimage(src):
-    """mkimage and dtc from the pinned U-Boot, built once for the host."""
+    """mkimage and dtc from the pinned U-Boot, built for the host once for each U-Boot pinned:
+    the tools of an earlier pin are not the ones this build says it makes its images with."""
     out = MKIMAGE.parents[1]
     log = LOGS / 'mkimage.log'
-    if not MKIMAGE.is_file():
+    pin = sources()['u-boot']['sha256'] + '\n'
+    made_from = out / 'u-boot.pin'
+    if not MKIMAGE.is_file() or not made_from.is_file() or made_from.read_text() != pin:
+        if out.is_dir():
+            shutil.rmtree(out)
         make = ['make', '-C', src, f'O={out}']
         env = build_env()
         run(make + ['tools-only_defconfig'], env=env, log=log)
@@ -57,6 +65,7 @@ def mkimage(src):
              'TOOLS_KWBIMAGE'], env=env, log=log)
         run(make + ['olddefconfig'], env=env, log=log)
         run(make + [f'-j{jobs()}', 'tools-only'], env=env, log=log)
+        made_from.write_text(pin)
     return MKIMAGE
 
 
